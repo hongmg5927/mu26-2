@@ -309,7 +309,7 @@
       { key: 'plan', label: '공연 기획하기', area: '모둠 평가', max: 20, options: [20, 10] },
       { key: 'perform', label: '공연하기', area: '모둠 평가', max: 30, options: [30, 20, 10] },
       { key: 'participation', label: '공연 참여 과정', area: '개인 평가', max: 10, options: [10, 0] },
-      { key: 'review', label: '감상평 작성하기', area: '개인 평가', max: 40, options: [40, 30, 20] }
+      { key: 'review', label: '감상평 작성하기', area: '개인 평가', max: 40, options: [40, 30, 20, 0] }
     ];
     const TOTAL_MAX = 100;
 
@@ -3026,7 +3026,7 @@
                 !act || !act.isSubmitted ? e('p', { className: 'text-2xs text-amber-700 font-bold' }, '⚠ 학생이 아직 최종 제출하지 않았어요. 그래도 채점할 수 있습니다.') : null,
                 e('div', { className: 'grid grid-cols-2 gap-3' },
                   e('div', null, e('label', { className: 'block font-bold text-slate-700 mb-1' }, '공연 참여 과정 (10 / 0)'), scoreSelect(gradingForm.participation, function(v) { set('participation', v); }, SCORE_ITEMS[2])),
-                  e('div', null, e('label', { className: 'block font-bold text-slate-700 mb-1' }, '감상평 작성하기 (40 / 30 / 20)'), scoreSelect(gradingForm.review, function(v) { set('review', v); }, SCORE_ITEMS[3]))
+                  e('div', null, e('label', { className: 'block font-bold text-slate-700 mb-1' }, '감상평 작성하기 (40 / 30 / 20 / 0)'), scoreSelect(gradingForm.review, function(v) { set('review', v); }, SCORE_ITEMS[3]))
                 ),
                 e('div', null,
                   e('label', { className: 'block font-bold text-slate-700 mb-1' }, e('i', { className: 'fa-solid fa-comment-dots text-indigo-500 mr-1' }), '학생에게 보여 줄 코멘트'),
