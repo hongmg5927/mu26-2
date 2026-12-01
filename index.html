@@ -326,7 +326,8 @@
       { score: 20, note: '공연 완성도가 좋았어요.' },
       { score: 10, note: '공연 완성도에 아쉬운 점이 있었어요.' }
     ];
-    const PERFORM_DEDUCT_NOTE = '모둠원 간 소통 과정(모둠 화합)에 문제가 있어 10점 감점되었어요.';
+    const PERFORM_DEDUCT_NOTE = '모둠의 전체 화합에 문제가 있어 10점 감점되었어요.';
+    const PERFORM_DEDUCT_MIN_NOTE = '모둠의 전체 화합에도 문제가 있었어요.'; // 완성도 10점 + 감점 (최저 10점 유지)
     const PERFORM_MIN = 10;
     const PART_REASONS = [
       { key: 'prep', label: '수업 시간 준비 미흡 (연습 안 함, 관련 없는 영상·게임·잠 등)' },
@@ -368,7 +369,8 @@
     function performNote(base, deduct) {
       const b = PERFORM_BASES.filter(function(x) { return x.score === Number(base); })[0];
       if (!b) return '';
-      return b.note + (deduct ? ' ' + PERFORM_DEDUCT_NOTE + (Number(base) - 10 < PERFORM_MIN ? ' (최저 ' + PERFORM_MIN + '점 유지)' : '') : '');
+      if (!deduct) return b.note;
+      return b.note + ' ' + (Number(base) - 10 < PERFORM_MIN ? PERFORM_DEDUCT_MIN_NOTE : PERFORM_DEDUCT_NOTE);
     }
     // 학생에게 보이는 항목별 코멘트 (점수가 없는 항목은 빈칸)
     function computeNotes(sub, groupInfo) {
