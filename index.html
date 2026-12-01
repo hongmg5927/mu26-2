@@ -353,13 +353,31 @@
       { key: 'plan', label: '악곡 분석 및 연주 계획', max: 20, step: 5, desc: '악곡 해석' },
       { key: 'critique', label: '자기 연주 비평', max: 20, step: 5, desc: '비평' }
     ];
-    const INST_MIN = 40, INST_MAX = 100;
+    const INST_MIN = 40, INST_MAX = 100, INST_NONE = 30;
+    const INSTRUMENTS = ['피아노', '기타', '핸드벨', '텅드럼', '우쿠렐레', '칼림바', '오타마톤'];
+    // 아무 활동도 하지 않은 학생 (모든 항목이 비었거나 0점)
+    function instNothing(r) {
+      return INST_ITEMS.every(function(it) { return !(isNum(r && r[it.key]) && r[it.key] > 0); });
+    }
     function instSum(r) {
       return INST_ITEMS.reduce(function(a, it) { return a + (isNum(r && r[it.key]) ? r[it.key] : 0); }, 0);
     }
     // 최종 점수: 합계가 100점을 넘으면 100점, 40점 미만이면 40점
+    // 단, 아무 활동도 하지 않은 학생(모든 항목이 비었거나 0점)은 30점
     function instFinal(r) {
+      if (instNothing(r)) return INST_NONE;
       return Math.min(INST_MAX, Math.max(INST_MIN, instSum(r)));
+    }
+    // 두 평가 합계 등급: 160 이상 A, 120~159 B, 119 이하 C
+    function gradeOf(total) {
+      return total >= 160 ? 'A' : total >= 120 ? 'B' : 'C';
+    }
+    // 공연 활동 점수: 확정 점수 (없으면 지금까지 채점된 점수, final=false)
+    function perfTotalOf(sub, groupInfo) {
+      const conf = getConfirmed(sub);
+      if (conf) return { value: conf.total, final: true };
+      const sc = computeScores(sub, groupInfo);
+      return sc.any ? { value: sc.total, final: false } : null;
     }
     // 생활기록부: UTF-8 바이트 수 (나이스는 한글 3바이트 기준)
     function byteLen(text) {
@@ -2720,8 +2738,10 @@
             setRecRequests((r.data && r.data.requests) || []);
           }
           setRecLoad(st);
-          // 학생 이름을 쓰려고 기악 점수 명단도 함께 불러옴
-          if (st === 'ok' && !instRows.length) {
+          // 두 평가 합계를 보여 주려고 공연 활동 기록도 새로 불러옴
+          if (st === 'ok') fetchSubmissionsFromCloud(u);
+          // 학생 이름·악기 점수를 쓰려고 기악 점수 명단도 함께 불러옴
+          if (st === 'ok') {
             const ri = await teacherRpc('teacher_list_inst', {});
             if (loadStateOf(ri) === 'ok') setInstRows((ri.data && ri.data.rows) || []);
           }
@@ -2730,6 +2750,11 @@
           const st = r.noToken ? await noTokenState() : loadStateOf(r);
           if (st === 'ok') setRecMine(r.data);
           setRecLoad(st);
+          // 두 평가 합계를 보여 주려고 내 악기 점수도 함께
+          if (st === 'ok') {
+            const ri = await studentRpc('student_get_inst', {});
+            if (loadStateOf(ri) === 'ok') setInstMine(ri.data);
+          }
         }
       };
 
@@ -3794,7 +3819,7 @@
               e('span', { className: 'text-xs font-bold' }, '최종 점수'),
               e('span', { className: 'text-xl font-black' }, fin, e('span', { className: 'text-xs font-bold text-slate-300 ml-1' }, '/ 100점'))
             ),
-            e('p', { className: 'text-2xs text-slate-500 leading-relaxed' }, '네 항목을 더한 점수는 ' + sum + '점이에요. 곡 난이도에 보너스 5점이 있어 합계는 최대 105점까지 나올 수 있고, 최종 점수는 100점을 넘으면 100점, 40점보다 낮으면 40점으로 정해져요.'),
+            e('p', { className: 'text-2xs text-slate-500 leading-relaxed' }, instNothing(r) ? '수행한 활동이 없어 최종 점수는 ' + INST_NONE + '점이에요.' : '네 항목을 더한 점수는 ' + sum + '점이에요. 곡 난이도에 보너스 5점이 있어 합계는 최대 105점까지 나올 수 있고, 최종 점수는 100점을 넘으면 100점, 40점보다 낮으면 40점으로 정해져요.'),
             r.comment && e('div', { className: 'p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs' },
               e('p', { className: 'font-bold text-sky-900 mb-1' }, '선생님 코멘트'),
               e('p', { className: 'whitespace-pre-wrap text-slate-700' }, r.comment)
@@ -3827,7 +3852,7 @@
           e('div', { className: 'bg-gradient-to-r from-sky-800 to-indigo-900 rounded-3xl p-5 text-white shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-3' },
             e('div', null,
               e('h2', { className: 'text-lg font-black' }, '악곡 해석 · 악기 표현 · 비평 채점'),
-              e('p', { className: 'text-xs text-sky-100 mt-1 leading-relaxed' }, '악기 연주 40 + 곡 난이도 25(보너스 5 포함) + 분석·계획 20 + 자기 비평 20 · 최종 = 합계를 40~100점으로 맞춤', e('br'), '학생에게는 [확인·공개]한 점수만 보여요. 파일 점수를 미리 넣어 두었으니 확인한 뒤 공개해 주세요.')
+              e('p', { className: 'text-xs text-sky-100 mt-1 leading-relaxed' }, '악기 연주 40 + 곡 난이도 25(보너스 5 포함) + 분석·계획 20 + 자기 비평 20 · 최종 = 합계를 40~100점으로 맞춤 (아무 활동도 없으면 30점)', e('br'), '학생에게는 [확인·공개]한 점수만 보여요. 파일 점수를 미리 넣어 두었으니 확인한 뒤 공개해 주세요.')
             ),
             e('div', { className: 'flex flex-wrap gap-2' },
               e('button', { onClick: loadInst, className: 'px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold' }, '새로고침'),
@@ -3861,7 +3886,11 @@
                   return e('tr', { key: id, className: 'whitespace-nowrap ' + (dirty ? 'bg-amber-50' : '') },
                     e('td', { className: 'py-1.5 px-2 font-mono font-bold' }, id),
                     e('td', { className: 'px-2' }, r.name),
-                    e('td', { className: 'px-2' }, e('input', { value: r.instrument || '', onChange: function(ev) { set({ instrument: ev.target.value }); }, className: 'w-20 p-1 border border-slate-300 rounded text-xs' })),
+                    e('td', { className: 'px-2' }, e('select', { value: r.instrument || '', onChange: function(ev) { set({ instrument: ev.target.value }); }, className: 'w-24 p-1 border border-slate-300 rounded text-xs bg-white' },
+                      e('option', { value: '' }, '–'),
+                      r.instrument && INSTRUMENTS.indexOf(r.instrument) === -1 && e('option', { value: r.instrument }, r.instrument),
+                      INSTRUMENTS.map(function(x) { return e('option', { key: x, value: x }, x); })
+                    )),
                     INST_ITEMS.map(function(it) { return e('td', { key: it.key, className: 'px-2 text-center' }, scoreOpt(it, r[it.key], function(v) { const p0 = {}; p0[it.key] = v; set(p0); })); }),
                     e('td', { className: 'px-2 text-center font-bold' }, instSum(r)),
                     e('td', { className: 'px-2 text-center font-black text-indigo-700' }, instFinal(r)),
@@ -3903,6 +3932,30 @@
       };
       const fmtTime = function(t) { try { return t ? new Date(t).toLocaleString('ko-KR') : ''; } catch (err) { return ''; } };
 
+      // 두 평가 합계 (공연 활동 100 + 악곡 해석·악기 표현·비평 100 = 200)
+      //   perf: { value, final } 또는 null / inst: 점수 또는 null / instFinalKnown: 공개 여부
+      const totalSummary = function(perf, inst, compact) {
+        const both = perf && isNum(inst);
+        const total = (perf ? perf.value : 0) + (isNum(inst) ? inst : 0);
+        const allFinal = both && perf.final;
+        const part = function(label, v, note) {
+          return e('span', { className: 'inline-flex items-baseline gap-1 whitespace-nowrap' },
+            e('span', { className: 'text-slate-500' }, label),
+            v === null ? e('span', { className: 'text-slate-400 font-bold' }, note || '채점 전') : e('b', { className: 'text-slate-900' }, v + ' / 100'),
+            note && v !== null ? e('span', { className: 'text-2xs text-amber-600' }, note) : null);
+        };
+        const gradeCls = { A: 'bg-emerald-600', B: 'bg-sky-600', C: 'bg-slate-500' };
+        const g = both ? gradeOf(total) : null;
+        return e('div', { className: compact ? 'flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs' : 'flex flex-wrap items-center gap-x-4 gap-y-2 text-xs' },
+          part('공연 활동', perf ? perf.value : null, perf && !perf.final ? '(확정 전)' : null),
+          part('악기 평가', isNum(inst) ? inst : null, isNum(inst) ? null : (compact ? '없음' : '확인 중')),
+          e('span', { className: 'inline-flex items-baseline gap-1 whitespace-nowrap' },
+            e('span', { className: 'text-slate-500' }, '합계'),
+            both ? e('b', { className: 'text-indigo-700' }, total + ' / 200') : e('span', { className: 'text-slate-400 font-bold' }, '두 평가가 모두 있어야 계산돼요')),
+          g && e('span', { className: 'px-2 py-0.5 rounded-full text-white font-black ' + gradeCls[g] }, g + (allFinal ? '' : ' (예상)'))
+        );
+      };
+
       const renderRecordStudent = function() {
         const m = recMine || {};
         const note = m.note;
@@ -3911,6 +3964,11 @@
           e('div', { className: 'rounded-3xl bg-gradient-to-br from-emerald-700 to-teal-700 text-white p-5 shadow-lg' },
             e('h2', { className: 'text-xl font-black' }, '생활기록부 점검'),
             e('p', { className: 'text-xs text-emerald-50 mt-1 leading-relaxed' }, '선생님이 작성한 내 음악 과목 세부능력 및 특기사항이에요. 사실과 다른 내용이나 오탈자가 있으면 아래에서 알려 주세요. 이 내용은 나만 볼 수 있어요.')
+          ),
+          e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-2' },
+            e('p', { className: 'text-sm font-black text-slate-900' }, '내 음악 수행평가 점수'),
+            totalSummary(mySub ? perfTotalOf(mySub, groupInfo) : null, instMine && instMine.status === 'ok' ? instFinal(instMine.row || {}) : null, false),
+            e('p', { className: 'text-2xs text-slate-400' }, '합계 160점 이상 A · 120~159점 B · 119점 이하 C. 선생님이 점수를 확정하기 전에는 (확정 전)·(예상)으로 보여요.')
           ),
           e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-2' },
             e('div', { className: 'flex items-center justify-between' },
@@ -4017,6 +4075,12 @@
                   dirty && e('span', { className: 'text-2xs font-bold text-amber-700' }, '저장 안 됨'),
                   e('span', { className: 'ml-auto text-2xs text-slate-400' }, val.length + '자 · ' + byteLen(val) + '바이트')
                 ),
+                (function() {
+                  const ir = instRows.filter(function(r) { return r.student_id === id; })[0];
+                  const sub = allSubmissions[id];
+                  return e('div', { className: 'px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-100' },
+                    totalSummary(sub ? perfTotalOf(sub, groupInfo) : null, ir ? instFinal(ir) : null, true));
+                })(),
                 e('textarea', { rows: 3, value: val, placeholder: '세부능력 및 특기사항 문장', onChange: function(ev) {
                   const v = ev.target.value;
                   setRecDrafts(function(prev) { const up = Object.assign({}, prev); if (v === saved) delete up[id]; else up[id] = v; return up; });
