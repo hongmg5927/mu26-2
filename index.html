@@ -357,7 +357,7 @@
     // 모둠 채점 사유: 저장된 것이 있으면 그대로, 예전 점수만 있으면 점수에서 추정 (guessed = 선생님 확인 필요)
     function groupDetailOf(gi) {
       const d = (gi && gi.detail) || {};
-      const out = { planReason: d.planReason || '', performBase: d.performBase || '', performDeduct: !!d.performDeduct, guessed: false };
+      const out = { planReason: d.planReason || '', performBase: d.performBase || '', performDeduct: !!d.performDeduct, groupComment: d.groupComment || '', guessed: false };
       if (!out.planReason && gi && isNum(gi.plan_score)) { out.planReason = gi.plan_score >= 20 ? 'ok' : 'revised'; out.guessed = true; }
       if (!out.performBase && gi && isNum(gi.perform_score)) { out.performBase = gi.perform_score; out.guessed = true; }
       return out;
@@ -615,7 +615,11 @@
           T(roleLabels(act).join(', ')), T(roleText), T(perfTypeText(act)), T(perfText), T(act ? act.difficulty : ''), T(act ? act.episode : ''), T(act ? act.completion : ''), T(peerText(act)),
           N(act ? evalCount : ''),
           N(sc.plan), N(sc.perform), N(sc.participation), N(sc.review), N(sc.any ? sc.total : ''),
-          T(ind.gradedAt || ''), T([notesText(conf && conf.notes ? conf.notes : computeNotes(sub, groupInfo), conf || sc), ind.comment ? '[선생님 말] ' + ind.comment : ''].filter(function(x) { return x; }).join('\n')), T(conf ? '확정 (' + conf.at + ')' : '미확정'), T((sub.grading && sub.grading.teacherFeedback) || '')
+          T(ind.gradedAt || ''), T([
+            notesText(conf && conf.notes ? conf.notes : computeNotes(sub, groupInfo), conf || sc),
+            (function() { const g0 = (groupInfo || {})[groupKey(sub.classNo, sub.groupNo)]; const gc = g0 && g0.detail && g0.detail.groupComment; return gc ? '[모둠 코멘트] ' + gc : ''; })(),
+            ind.comment ? '[선생님 말] ' + ind.comment : ''
+          ].filter(function(x) { return x; }).join('\n')), T(conf ? '확정 (' + conf.at + ')' : '미확정'), T((sub.grading && sub.grading.teacherFeedback) || '')
         ]);
       });
 
@@ -645,8 +649,8 @@
       });
 
       // 4) 모둠별 요약 (평균 별점은 최종 제출한 평가만)
-      const groups = { name: '모둠별 요약', widths: [5, 5, 24, 30, 26, 30, 10, 10, 12, 10], rows: [[
-        H('반'), H('조'), H('공연 제목'), H('영상 링크'), H('조원 (선생님 입력)'), H('사이트에 등록한 조원'), H('받은 평가 수'), H('평균 별점'), H('공연 기획하기(20)'), H('공연하기(30)')
+      const groups = { name: '모둠별 요약', widths: [5, 5, 24, 30, 26, 30, 10, 10, 12, 10, 40], rows: [[
+        H('반'), H('조'), H('공연 제목'), H('영상 링크'), H('조원 (선생님 입력)'), H('사이트에 등록한 조원'), H('받은 평가 수'), H('평균 별점'), H('공연 기획하기(20)'), H('공연하기(30)'), H('모둠 코멘트')
       ]] };
       CLASSES.forEach(function(c) {
         GROUPS.forEach(function(g) {
@@ -658,7 +662,8 @@
             { v: c, s: 4 }, { v: g, s: 4 }, { v: gi.title || '', s: 2 }, { v: gi.video_url || '', s: 2 }, { v: gi.members || '', s: 2 },
             { v: members.map(function(s) { return s.studentName + '(' + s.studentId + ')'; }).join(', '), s: 2 },
             { v: stats.count, s: 4 }, { v: stats.avg === null ? '' : Math.round(stats.avg * 100) / 100, s: 4 },
-            { v: blank(gi.plan_score), s: 4 }, { v: blank(gi.perform_score), s: 4 }
+            { v: blank(gi.plan_score), s: 4 }, { v: blank(gi.perform_score), s: 4 },
+            { v: (gi.detail && gi.detail.groupComment) || '', s: 2 }
           ]);
         });
       });
@@ -2170,7 +2175,7 @@
         const partGuess = isNum(ind.participation) && ind.participation === 0 && !pr.prep && !pr.comm;
         setGradingForm({
           plan: v(gi.plan_score), perform: v(gi.perform_score),
-          planReason: gd.planReason, performBase: gd.performBase ? String(gd.performBase) : '', performDeduct: gd.performDeduct, groupGuessed: gd.guessed,
+          planReason: gd.planReason, performBase: gd.performBase ? String(gd.performBase) : '', performDeduct: gd.performDeduct, groupGuessed: gd.guessed, groupComment: gd.groupComment,
           participation: v(ind.participation), partPrep: !!pr.prep || partGuess, partComm: !!pr.comm, partGuessed: partGuess,
           review: v(ind.review),
           comment: ind.comment || '', teacherFeedback: (s.grading && s.grading.teacherFeedback) || ''
@@ -2193,7 +2198,7 @@
           // 1) 모둠 점수 (조원 모두에게 적용)
           const c = target.classNo, g = target.groupNo;
           const plan = planScoreOf(gradingForm.planReason), perform = performScoreOf(gradingForm.performBase, gradingForm.performDeduct);
-          const detail = { planReason: gradingForm.planReason || '', performBase: Number(gradingForm.performBase) || null, performDeduct: !!gradingForm.performDeduct };
+          const detail = { planReason: gradingForm.planReason || '', performBase: Number(gradingForm.performBase) || null, performDeduct: !!gradingForm.performDeduct, groupComment: String(gradingForm.groupComment || '').trim() };
           if (c && g) {
             const gi = groupInfoRef.current[groupKey(c, g)] || {};
             const curPlan = isNum(gi.plan_score) ? gi.plan_score : null;
@@ -2296,7 +2301,7 @@
         return {
           title: gi.title || '', video_url: gi.video_url || '', members: gi.members || '',
           planReason: groupDetailOf(gi).planReason, performBase: groupDetailOf(gi).performBase ? String(groupDetailOf(gi).performBase) : '',
-          performDeduct: groupDetailOf(gi).performDeduct, groupGuessed: groupDetailOf(gi).guessed
+          performDeduct: groupDetailOf(gi).performDeduct, groupGuessed: groupDetailOf(gi).guessed, groupComment: groupDetailOf(gi).groupComment
         };
       };
       const setGroupDraft = function(c, g, patch) {
@@ -2316,7 +2321,7 @@
         try {
           const gi = groupInfoRef.current[k] || {};
           const plan = planScoreOf(d.planReason), perform = performScoreOf(d.performBase, d.performDeduct);
-          const detail = { planReason: d.planReason || '', performBase: Number(d.performBase) || null, performDeduct: !!d.performDeduct };
+          const detail = { planReason: d.planReason || '', performBase: Number(d.performBase) || null, performDeduct: !!d.performDeduct, groupComment: String(d.groupComment || '').trim() };
           const scoreChanged = plan !== (isNum(gi.plan_score) ? gi.plan_score : null) || perform !== (isNum(gi.perform_score) ? gi.perform_score : null);
           const row = await saveGroupRow(c, g, { title: (d.title || '').trim(), video_url: url, members: (d.members || '').trim(), plan_score: plan, perform_score: perform, detail: detail });
           if (!row) { showToast('저장하지 못했습니다. ' + groupErrorText(), 9000); return; }
@@ -2452,7 +2457,8 @@
             } else if (isNetworkFailure(res)) {
               markOffline();
             }
-            const gr = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, title, video_url, members, plan_score, perform_score'));
+            let gr = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, title, video_url, members, plan_score, perform_score, detail'));
+            if (gr.error && !isNetworkFailure(gr)) gr = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, title, video_url, members, plan_score, perform_score'));
             if (!gr.error && gr.data) {
               groups = {};
               gr.data.forEach(function(r) { groups[groupKey(r.class_no, r.group_no)] = r; });
@@ -2558,6 +2564,8 @@
         if (!conf && !live.any) return null;
         const scores = conf ? { plan: conf.plan, perform: conf.perform, participation: conf.participation, review: conf.review, total: conf.total } : live;
         const ind = (mySub && mySub.grading && mySub.grading.ind) || {};
+        const myGi = mySub && mySub.classNo && mySub.groupNo ? groupInfo[groupKey(mySub.classNo, mySub.groupNo)] : null;
+        const myGroupComment = myGi && myGi.detail && String(myGi.detail.groupComment || '').trim();
         return e('div', { className: 'rounded-2xl border-2 ' + (conf ? 'border-emerald-300 bg-emerald-50' : 'border-violet-200 bg-violet-50') + ' p-4 sm:p-5 space-y-3' },
           e('div', { className: 'flex items-center justify-between gap-2 flex-wrap' },
             e('div', { className: 'flex items-center gap-2' },
@@ -2567,6 +2575,10 @@
             e('span', { className: 'text-2xs font-bold ' + (conf ? 'text-emerald-700' : 'text-violet-700') }, conf ? '확정: ' + conf.at : '선생님이 확정하기 전이라 바뀔 수 있어요')
           ),
           e(ScoreTable, { scores: scores, final: !!conf, notes: conf && conf.notes ? conf.notes : computeNotes(mySub, groupInfo) }),
+          myGroupComment && e('div', { className: 'p-3 rounded-xl bg-white border border-violet-200 text-xs leading-relaxed' },
+            e('p', { className: 'font-bold text-violet-800 mb-1' }, e('i', { className: 'fa-solid fa-people-group text-violet-500 mr-1' }), '우리 모둠에게 선생님이 남긴 말'),
+            e('p', { className: 'whitespace-pre-wrap text-slate-700' }, myGroupComment)
+          ),
           ind.comment && e('div', { className: 'p-3 rounded-xl bg-white border border-slate-200 text-xs leading-relaxed' },
             e('p', { className: 'font-bold text-slate-700 mb-1' }, e('i', { className: 'fa-solid fa-comment-dots text-violet-500 mr-1' }), '선생님이 덧붙인 말'),
             e('p', { className: 'whitespace-pre-wrap text-slate-700' }, ind.comment)
@@ -2959,6 +2971,12 @@
             pickRow([{ value: '', label: '채점 전' }].concat(PERFORM_BASES.map(function(r) { return { value: String(r.score), label: '완성도 ' + r.score + '점' }; })),
               v.performBase ? String(v.performBase) : '', function(x) { onPatch({ performBase: x }); }),
             checkRow('deduct', v.performDeduct, '소통 과정(모둠 화합)에 문제가 있음 → 10점 감점 (최저 ' + PERFORM_MIN + '점)', function() { onPatch({ performDeduct: !v.performDeduct }); })
+          ),
+          e('div', { className: 'space-y-1' },
+            e('p', { className: 'font-bold text-slate-700' }, '모둠 코멘트 ', e('span', { className: 'text-2xs font-bold text-violet-700' }, '— 이 조 학생 모두가 함께 봐요')),
+            e('textarea', { rows: 2, value: v.groupComment || '', onChange: function(ev) { onPatch({ groupComment: ev.target.value }); },
+              placeholder: '모둠 전체에게 해 주고 싶은 말 (칭찬, 공연에서 좋았던 점, 보완할 점 등). 비워 두어도 됩니다.',
+              className: 'w-full p-2 border border-slate-300 rounded-lg bg-white text-xs leading-relaxed' })
           )
         );
       };
