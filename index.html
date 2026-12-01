@@ -344,6 +344,28 @@
       0: '감상평을 제출하지 않았어요.'
     };
 
+    // ---------------------------------------------------------
+    // 악곡 해석·악기 표현·비평 (기악 수행평가) 점수
+    // ---------------------------------------------------------
+    const INST_ITEMS = [
+      { key: 'inst', label: '악기 연주', max: 40, step: 5, desc: '악기 표현' },
+      { key: 'diff', label: '곡 난이도', max: 25, step: 5, desc: '20점 + 보너스 5점' },
+      { key: 'plan', label: '악곡 분석 및 연주 계획', max: 20, step: 5, desc: '악곡 해석' },
+      { key: 'critique', label: '자기 연주 비평', max: 20, step: 5, desc: '비평' }
+    ];
+    const INST_MIN = 40, INST_MAX = 100;
+    function instSum(r) {
+      return INST_ITEMS.reduce(function(a, it) { return a + (isNum(r && r[it.key]) ? r[it.key] : 0); }, 0);
+    }
+    // 최종 점수: 합계가 100점을 넘으면 100점, 40점 미만이면 40점
+    function instFinal(r) {
+      return Math.min(INST_MAX, Math.max(INST_MIN, instSum(r)));
+    }
+    // 생활기록부: UTF-8 바이트 수 (나이스는 한글 3바이트 기준)
+    function byteLen(text) {
+      try { return new TextEncoder().encode(String(text || '')).length; } catch (err) { return String(text || '').length; }
+    }
+
     function planScoreOf(reason) {
       const r = PLAN_REASONS.filter(function(x) { return x.key === reason; })[0];
       return r ? r.score : null;
@@ -1000,6 +1022,27 @@
       // 모둠 관리 입력값 (키 '반-조' → { title, video_url, members, plan, perform })
       const [groupDrafts, setGroupDrafts] = useState({});
       const [groupBusy, setGroupBusy] = useState('');
+      // 악곡 해석·악기 표현·비평 탭
+      const [instRows, setInstRows] = useState([]);          // 교사: 전체 학생 점수
+      const [instDrafts, setInstDrafts] = useState({});      // 교사: 고치는 중인 줄 (학번 → 값)
+      const [instLoad, setInstLoad] = useState('idle');      // idle / loading / ok / missing / relogin / error
+      const [instMine, setInstMine] = useState(null);        // 학생: { status, row }
+      const [instClass, setInstClass] = useState('5');
+      const [instBusy, setInstBusy] = useState(false);
+      const [instNew, setInstNew] = useState({ id: '', name: '' });
+      // 생활기록부 점검 탭
+      const [recNotes, setRecNotes] = useState({});          // 교사: 학번 → { body, updated_at }
+      const [recRequests, setRecRequests] = useState([]);    // 교사: 전체 요청
+      const [recDrafts, setRecDrafts] = useState({});        // 교사: 고치는 중인 문장
+      const [recLoad, setRecLoad] = useState('idle');
+      const [recMine, setRecMine] = useState(null);          // 학생: { note, requests }
+      const [recClass, setRecClass] = useState('5');
+      const [recBusy, setRecBusy] = useState(false);
+      const [recReqFilter, setRecReqFilter] = useState('대기');
+      const [recReplies, setRecReplies] = useState({});      // 교사: 요청 번호 → 답변
+      const [showBulkPaste, setShowBulkPaste] = useState(false);
+      const [bulkText, setBulkText] = useState('');
+      const [reqForm, setReqForm] = useState({ kind: '수정 요청', body: '' });
 
       const [newTeacherId, setNewTeacherId] = useState('');
       const [newTeacherPw, setNewTeacherPw] = useState('');
@@ -1393,7 +1436,36 @@
         });
       };
 
-      // 오프라인 때 이 기기에서 만든 계정을 서버로 옮기기 (이 기기에 쓴 기록이 아직 전달 전일 때만)
+      // 서버 함수 부르기: { data } / { missing: 함수 없음(추가 SQL 실행 전) } / { net: 연결 실패 } / { error }
+      const callRpc = async function(name, args, ms) {
+        try {
+          const res = await withTimeout(supabaseClient.rpc(name, args || {}), ms || SERVER_CHECK_MS);
+          if (res.error) {
+            if (isNetworkFailure(res)) return { net: true, error: res.error };
+            if (isMissingFunction(res.error)) return { missing: true, error: res.error };
+            return { error: res.error };
+          }
+          return { data: res.data };
+        } catch (err) {
+          if (isNetworkFailure(err)) return { net: true, error: err };
+          return { error: err };
+        }
+      };
+
+      // 교사 전용 서버 함수 (로그인 때 받은 토큰을 함께 보냄). 'denied'면 로그인이 만료된 것
+      const TEACHER_RELOGIN_MSG = '교사 로그인이 만료되었어요. 로그아웃한 뒤 다시 로그인해 주세요.';
+      const teacherRpc = async function(name, args, ms) {
+        const tok = currentUserRef.current && currentUserRef.current.role === 'teacher' ? currentUserRef.current.token : null;
+        if (!tok) return { noToken: true };
+        const r = await callRpc(name, Object.assign({ p_token: tok }, args || {}), ms);
+        if (r.net) markOffline();
+        const d = r.data;
+        if (d === 'denied' || (d && d.status === 'denied')) return { denied: true };
+        return r;
+      };
+
+      // 오프라인 때 이 기기에서 만든 계정을 서버로 옮기기 (이 기기에 쓴 기록이 아직 전달 전이거나 서버에 기록이 있을 때만)
+      //   성공하면 { student_id, name, token? }
       const migrateLegacyAccount = async function(id) {
         const local = getStudentAccounts()[id];
         if (!local) return null;
@@ -1401,6 +1473,10 @@
           const subRes = await withTimeout(supabaseClient.from('submissions').select('student_id').eq('student_id', String(id)).maybeSingle());
           if (subRes.error || !subRes.data) return null;
         }
+        const r = await callRpc('student_register', { p_id: String(id), p_name: local.name, p_pw: local.pw, p_restore: true });
+        if (r.data && r.data.status === 'ok') return { student_id: String(id), name: local.name, token: r.data.token };
+        if (!r.missing) return null;
+        // 추가 SQL 실행 전: 예전 방식
         const acc = { student_id: String(id), name: local.name, pw: local.pw };
         const ins = await withTimeout(supabaseClient.from('students').upsert(acc, { onConflict: 'student_id' }));
         return ins.error ? null : acc;
@@ -1410,19 +1486,44 @@
       const verifyStudentStillExists = async function(user) {
         if (!cloudReady() || !user || user.role !== 'student') return true;
         try {
-          const res = await cloudGetAccount(user.id);
-          if (res.error) { if (isNetworkFailure(res)) markOffline(); return true; }
-          if (res.data) {
+          const ex = await callRpc('student_exists', { p_id: String(user.id) });
+          if (ex.net) { markOffline(); return true; }
+          let exists = null;
+          let serverPw = null;
+          if (ex.missing) {
+            // 추가 SQL 실행 전: 예전 방식 (계정 표 직접 확인)
+            const res = await cloudGetAccount(user.id);
+            if (res.error) { if (isNetworkFailure(res)) markOffline(); return true; }
+            exists = !!res.data;
+            serverPw = res.data ? res.data.pw : null;
+          } else if (ex.error) {
+            return true;
+          } else {
+            exists = !!ex.data;
+          }
+          if (exists) {
             const local = getStudentAccounts()[user.id];
-            if (getPendingSync().indexOf(String(user.id)) !== -1 && local && local.pw !== res.data.pw) {
-              updateCurrentUserSession(null);
-              showToast('서버에 같은 학번의 계정이 있어요. 원래 비밀번호로 다시 로그인하면 이 기기에 쓴 기록이 전달됩니다.', 7000);
-              return false;
+            if (getPendingSync().indexOf(String(user.id)) !== -1 && local) {
+              // 이 기기에만 있는 기록을 보내기 전에, 같은 학번의 서버 계정 비밀번호와 맞는지 확인
+              let samePw = true;
+              if (serverPw !== null) samePw = local.pw === serverPw;
+              else if (!user.token) {
+                const lg = await callRpc('student_login', { p_id: String(user.id), p_pw: local.pw });
+                if (lg.data && lg.data.status === 'wrong_pw') samePw = false;
+                if (lg.data && lg.data.status === 'ok') updateCurrentUserSession(Object.assign({}, user, { token: lg.data.token }));
+              }
+              if (!samePw) {
+                updateCurrentUserSession(null);
+                showToast('서버에 같은 학번의 계정이 있어요. 원래 비밀번호로 다시 로그인하면 이 기기에 쓴 기록이 전달됩니다.', 7000);
+                return false;
+              }
             }
             pushPendingForStudent(user.id);
             return true;
           }
-          if (await migrateLegacyAccount(user.id)) {
+          const mig = await migrateLegacyAccount(user.id);
+          if (mig) {
+            if (mig.token) updateCurrentUserSession(Object.assign({}, user, { token: mig.token }));
             pushPendingForStudent(user.id);
             return true;
           }
@@ -1477,24 +1578,40 @@
 
         setAuthBusy(true);
         let goOffline = false;
+        let token = null;
         try {
-          const accRes = await cloudGetAccount(id);
-          if (accRes.error) {
-            if (isNetworkFailure(accRes)) { goOffline = true; } else { showAccountError(accRes.error); return; }
-          } else {
-            if (accRes.data) { showToast('이미 등록된 학번입니다. [로그인]으로 들어가 주세요.'); return; }
-            const subRes = await withTimeout(supabaseClient.from('submissions').select('student_id').eq('student_id', String(id)).maybeSingle(), SERVER_CHECK_MS);
-            if (isNetworkFailure(subRes)) {
-              goOffline = true;
-            } else if (subRes.data) {
-              showToast('이미 기록이 있는 학번입니다. 처음 가입한 기기에서 로그인하거나 선생님께 문의하세요.');
-              return;
+          const rr = await callRpc('student_register', { p_id: id, p_name: name, p_pw: pw, p_restore: false });
+          if (rr.net) {
+            goOffline = true;
+          } else if (rr.data) {
+            const st = rr.data.status;
+            if (st === 'exists') { showToast('이미 등록된 학번입니다. [로그인]으로 들어가 주세요.'); return; }
+            if (st === 'has_record') { showToast('이미 기록이 있는 학번입니다. 처음 가입한 기기에서 로그인하거나 선생님께 문의하세요.'); return; }
+            if (st !== 'ok') { showToast('학번·성명·비밀번호를 다시 확인해 주세요.'); return; }
+            token = rr.data.token || null;
+          } else if (rr.missing) {
+            // 추가 SQL 실행 전: 예전 방식
+            const accRes = await cloudGetAccount(id);
+            if (accRes.error) {
+              if (isNetworkFailure(accRes)) { goOffline = true; } else { showAccountError(accRes.error); return; }
             } else {
-              const ins = await withTimeout(supabaseClient.from('students').insert({ student_id: String(id), name: name, pw: pw }), SERVER_CHECK_MS);
-              if (ins.error) {
-                if (isNetworkFailure(ins)) { goOffline = true; } else { showAccountError(ins.error); return; }
+              if (accRes.data) { showToast('이미 등록된 학번입니다. [로그인]으로 들어가 주세요.'); return; }
+              const subRes = await withTimeout(supabaseClient.from('submissions').select('student_id').eq('student_id', String(id)).maybeSingle(), SERVER_CHECK_MS);
+              if (isNetworkFailure(subRes)) {
+                goOffline = true;
+              } else if (subRes.data) {
+                showToast('이미 기록이 있는 학번입니다. 처음 가입한 기기에서 로그인하거나 선생님께 문의하세요.');
+                return;
+              } else {
+                const ins = await withTimeout(supabaseClient.from('students').insert({ student_id: String(id), name: name, pw: pw }), SERVER_CHECK_MS);
+                if (ins.error) {
+                  if (isNetworkFailure(ins)) { goOffline = true; } else { showAccountError(ins.error); return; }
+                }
               }
             }
+          } else {
+            showAccountError(rr.error);
+            return;
           }
         } catch (err) {
           if (isNetworkFailure(err)) { goOffline = true; } else { showAccountError(err); return; }
@@ -1515,7 +1632,7 @@
         syncStudentToCloud(id, initSub);
         cacheLocalAccount(id, name, pw);
         formDirtyRef.current = false;
-        updateCurrentUserSession({ role: 'student', id: id, name: name });
+        updateCurrentUserSession({ role: 'student', id: id, name: name, token: token || undefined });
         setIsRegisterMode(false);
         setMainTab('activity');
         fetchGroupInfo({ role: 'student', id: id }, null);
@@ -1530,18 +1647,45 @@
         if (!cloudReady()) { loginOnThisDevice(id, pw); return; }
         if (authBusy) return;
         let acc = null;
+        let token = null;
         let goOffline = false;
+        let legacy = false;
         setAuthBusy(true);
         try {
-          const res = await cloudGetAccount(id);
-          if (res.error) {
-            if (isNetworkFailure(res)) { goOffline = true; } else { showAccountError(res.error); return; }
-          } else {
-            acc = res.data;
-            if (!acc) {
+          const lr = await callRpc('student_login', { p_id: id, p_pw: pw });
+          if (lr.net) {
+            goOffline = true;
+          } else if (lr.data) {
+            const st = lr.data.status;
+            if (st === 'locked') { showToast('비밀번호를 10번 틀려 10분 동안 로그인이 잠겼어요. 잠시 후 다시 시도해 주세요.', 6000); return; }
+            if (st === 'wrong_pw') { showToast('비밀번호가 일치하지 않습니다.'); return; }
+            if (st === 'ok') {
+              acc = { student_id: id, name: lr.data.name, pw: pw };
+              token = lr.data.token || null;
+            } else {
+              // 서버에 계정 없음 → 이 기기에서 오프라인으로 만든 계정이면 서버로 옮기기
               const local = getStudentAccounts()[id];
-              if (local && local.pw === pw) acc = await migrateLegacyAccount(id);
+              if (local && local.pw === pw) {
+                const mig = await migrateLegacyAccount(id);
+                if (mig) { acc = { student_id: id, name: mig.name, pw: pw }; token = mig.token || null; }
+              }
             }
+          } else if (lr.missing) {
+            // 추가 SQL 실행 전: 예전 방식
+            legacy = true;
+            const res = await cloudGetAccount(id);
+            if (res.error) {
+              if (isNetworkFailure(res)) { goOffline = true; } else { showAccountError(res.error); return; }
+            } else {
+              acc = res.data;
+              if (!acc) {
+                const local = getStudentAccounts()[id];
+                if (local && local.pw === pw) acc = await migrateLegacyAccount(id);
+              }
+            }
+          } else {
+            showAccountError(lr.error);
+            return;
           }
         } catch (err) {
           if (isNetworkFailure(err)) { goOffline = true; } else { showAccountError(err); return; }
@@ -1560,10 +1704,10 @@
           showToast('등록되지 않은 학번입니다. [최초 등록하기]를 눌러주세요.');
           return;
         }
-        if (acc.pw !== pw) { showToast('비밀번호가 일치하지 않습니다.'); return; }
-        const loggedUser = { role: 'student', id: String(acc.student_id), name: acc.name };
+        if (legacy && acc.pw !== pw) { showToast('비밀번호가 일치하지 않습니다.'); return; }
+        const loggedUser = { role: 'student', id: String(acc.student_id), name: acc.name, token: token || undefined };
         clearGroupCache();
-        cacheLocalAccount(loggedUser.id, acc.name, acc.pw);
+        cacheLocalAccount(loggedUser.id, acc.name, pw);
         formDirtyRef.current = false;
         updateCurrentUserSession(loggedUser);
         setMainTab('activity');
@@ -1582,8 +1726,8 @@
         return err.code === 'PGRST202' || err.code === '42883' || /Could not find the function|does not exist/i.test(String(err.message || ''));
       };
 
-      const finishTeacherLogin = function(id) {
-        const tUser = { role: 'teacher', id: id, name: '음악 교사' };
+      const finishTeacherLogin = function(id, token) {
+        const tUser = { role: 'teacher', id: id, name: '음악 교사', token: token || undefined };
         updateCurrentUserSession(tUser);
         setShowTeacherModal(false);
         setTeacherIdInput('');
@@ -1614,10 +1758,19 @@
         if (!cloudReady()) { localTeacherLogin(id, pw, false, '서버 응답이 없어 이 컴퓨터에 저장된 계정으로 접속했습니다.'); return; }
         if (authBusy) return;
         setAuthBusy(true);
-        let result = null, err = null;
+        let result = null, err = null, token = null;
         try {
-          const res = await withTimeout(supabaseClient.rpc('teacher_login', { p_id: id, p_pw: pw }), SERVER_CHECK_MS);
-          if (res.error) err = res.error; else result = res.data;
+          // 토큰을 함께 받는 로그인 (추가 SQL 실행 후). 없으면 예전 로그인
+          const ts = await callRpc('teacher_session', { p_id: id, p_pw: pw });
+          if (ts.data) {
+            result = ts.data.status;
+            token = ts.data.token || null;
+          } else if (ts.missing) {
+            const res = await withTimeout(supabaseClient.rpc('teacher_login', { p_id: id, p_pw: pw }), SERVER_CHECK_MS);
+            if (res.error) err = res.error; else result = res.data;
+          } else {
+            err = ts.error;
+          }
         } catch (e2) {
           err = e2;
         } finally {
@@ -1635,7 +1788,7 @@
           }
           return;
         }
-        if (result === 'ok') { finishTeacherLogin(id); return; }
+        if (result === 'ok') { finishTeacherLogin(id, token); return; }
         if (result === 'locked') { showToast('비밀번호를 10번 틀려 10분 동안 교사 로그인이 잠겼습니다. 잠시 후 다시 시도해 주세요.', 7000); return; }
         if (result === 'no_account') { localTeacherLogin(id, pw, true, '서버에 교사 계정이 없어 이 컴퓨터의 계정으로 접속했습니다. 안내된 SQL을 실행해 주세요.'); return; }
         showToast('아이디 또는 6자리 비밀번호가 일치하지 않습니다.');
@@ -1718,7 +1871,7 @@
           const updated = { id: newId, pw: newTeacherPw };
           setTeacherAuth(updated);
           safeSetLocal('perf_teacher_auth', JSON.stringify(updated));
-          updateCurrentUserSession({ role: 'teacher', id: newId, name: '음악 교사' });
+          updateCurrentUserSession({ role: 'teacher', id: newId, name: '음악 교사', token: (currentUser && currentUser.token) || undefined });
           setNewTeacherPw('');
           setCurrentTeacherPw('');
         };
@@ -2064,7 +2217,11 @@
         let failed = false;
         try {
           const r1 = await withTimeout(supabaseClient.from('submissions').delete().neq('student_id', '_empty_'));
-          const r2 = await withTimeout(supabaseClient.from('students').delete().neq('student_id', '_empty_'));
+          let r2 = { error: null };
+          const tr = await teacherRpc('teacher_students_reset', {});
+          if (tr.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+          if (tr.noToken || tr.missing) r2 = await withTimeout(supabaseClient.from('students').delete().neq('student_id', '_empty_'));
+          else if (tr.error || tr.net) r2 = { error: tr.error || { message: 'net' } };
           const r3 = await withTimeout(supabaseClient.from('group_info').delete().gte('class_no', 0));
           failed = !!(r1.error || r2.error || r3.error);
         } catch (err) {
@@ -2347,18 +2504,29 @@
         if (!ID_RULE.test(newId)) { showToast('학번은 숫자 4~5자리로 입력해 주세요.'); return; }
         if (!newName) { showToast('성명을 입력해 주세요.'); return; }
 
+        if (oldId !== newId && allSubmissions[newId]) { showToast('변경하려는 학번(' + newId + ')이 이미 존재합니다.'); return; }
+        // 계정(학번·이름) 바꾸기: 서버 함수 (추가 SQL 실행 후) → 없으면 예전 방식
+        let legacyAcc = false;
+        const tr = await teacherRpc('teacher_student_rename', { p_old: String(oldId), p_new: String(newId), p_name: newName });
+        if (tr.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+        if (tr.net) { showToast(SERVER_DOWN_MSG, 6000); return; }
+        if (tr.noToken || tr.missing) legacyAcc = true;
+        else if (tr.data === 'dup') { showToast('변경하려는 학번(' + newId + ')이 이미 존재합니다.'); return; }
+        else if (tr.data !== 'ok') { showAccountError(tr.error || { message: String(tr.data) }); return; }
         let currentPw = '0000';
-        try {
-          const oldAcc = await cloudGetAccount(oldId);
-          if (oldAcc.error) { showAccountError(oldAcc.error); return; }
-          if (oldAcc.data) currentPw = oldAcc.data.pw;
-          if (oldId !== newId) {
-            const dup = await cloudGetAccount(newId);
-            if (dup.data || allSubmissions[newId]) { showToast('변경하려는 학번(' + newId + ')이 이미 존재합니다.'); return; }
+        if (legacyAcc) {
+          try {
+            const oldAcc = await cloudGetAccount(oldId);
+            if (oldAcc.error) { showAccountError(oldAcc.error); return; }
+            if (oldAcc.data) currentPw = oldAcc.data.pw;
+            if (oldId !== newId) {
+              const dup = await cloudGetAccount(newId);
+              if (dup.data) { showToast('변경하려는 학번(' + newId + ')이 이미 존재합니다.'); return; }
+            }
+          } catch (err) {
+            showAccountError(err);
+            return;
           }
-        } catch (err) {
-          showAccountError(err);
-          return;
         }
 
         const cur = await readSubFromCloud(oldId);
@@ -2377,8 +2545,10 @@
         }
 
         try {
-          const accRes = await withTimeout(supabaseClient.from('students').upsert({ student_id: String(newId), name: newName, pw: currentPw }, { onConflict: 'student_id' }));
-          if (accRes.error) { showAccountError(accRes.error); return; }
+          if (legacyAcc) {
+            const accRes = await withTimeout(supabaseClient.from('students').upsert({ student_id: String(newId), name: newName, pw: currentPw }, { onConflict: 'student_id' }));
+            if (accRes.error) { showAccountError(accRes.error); return; }
+          }
           let ok;
           if (oldId !== newId && cur) {
             // 학번 변경: 기존 줄을 새 학번으로 옮김 (활동 기록은 그대로라 마감 뒤에도 가능)
@@ -2390,7 +2560,7 @@
           if (!ok) { showToast('학생 정보를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return; }
           if (oldId !== newId) {
             await withTimeout(supabaseClient.from('submissions').delete().eq('student_id', String(oldId)));
-            await withTimeout(supabaseClient.from('students').delete().eq('student_id', String(oldId)));
+            if (legacyAcc) await withTimeout(supabaseClient.from('students').delete().eq('student_id', String(oldId)));
           }
         } catch (err) {
           console.error('Student Edit Cloud Error:', err);
@@ -2428,7 +2598,11 @@
         try {
           // 기록을 먼저 지운 뒤 계정을 지움 (학생 기기에서 계정이 다시 옮겨지는 일을 막기 위한 순서)
           const r1 = await withTimeout(supabaseClient.from('submissions').delete().eq('student_id', String(targetId)));
-          const r2 = await withTimeout(supabaseClient.from('students').delete().eq('student_id', String(targetId)));
+          let r2 = { error: null };
+          const tr = await teacherRpc('teacher_student_delete', { p_id: String(targetId) });
+          if (tr.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+          if (tr.noToken || tr.missing) r2 = await withTimeout(supabaseClient.from('students').delete().eq('student_id', String(targetId)));
+          else if (tr.error || tr.net) r2 = { error: tr.error || { message: 'net' } };
           cloudFailed = !!(r1.error || r2.error);
         } catch(err) {
           console.error('Student Delete Cloud Error:', err);
@@ -2440,6 +2614,232 @@
         setEditingStudentTargetId(null);
         showToast(sName + ' 학생의 계정과 기록이 모두 삭제되었습니다. 🗑️');
       };
+
+      // =========================================================
+      // [악곡 해석·악기 표현·비평] 점수
+      // =========================================================
+      // 서버 함수 결과를 화면 상태로 (토큰 없음·만료 → 다시 로그인, 함수 없음 → 준비 중)
+      const loadStateOf = function(r) {
+        if (r.noToken || r.denied) return 'relogin';
+        if (r.missing) return 'missing';
+        if (r.net) return 'offline';
+        if (r.error) return 'error';
+        return 'ok';
+      };
+      const studentRpc = async function(name, args) {
+        const u = currentUserRef.current;
+        if (!u || u.role !== 'student' || !u.token) return { noToken: true };
+        const r = await callRpc(name, Object.assign({ p_token: u.token }, args || {}));
+        if (r.net) markOffline();
+        const d = r.data;
+        if (d === 'denied' || (d && d.status === 'denied')) return { denied: true };
+        return r;
+      };
+
+      // 토큰이 없을 때: 서버에 새 기능이 아직 없으면 '준비 중', 있으면 '다시 로그인'
+      const noTokenState = async function() {
+        const pr = await callRpc('student_exists', { p_id: '0' });
+        if (pr.missing) return 'missing';
+        if (pr.net) return 'offline';
+        return 'relogin';
+      };
+
+      const loadInst = async function() {
+        const u = currentUserRef.current;
+        if (!u || !cloudReady()) return;
+        setInstLoad('loading');
+        if (u.role === 'teacher') {
+          const r = await teacherRpc('teacher_list_inst', {});
+          const st = r.noToken ? await noTokenState() : loadStateOf(r);
+          if (st === 'ok') { setInstRows((r.data && r.data.rows) || []); }
+          setInstLoad(st);
+        } else {
+          const r = await studentRpc('student_get_inst', {});
+          const st = r.noToken ? await noTokenState() : loadStateOf(r);
+          if (st === 'ok') setInstMine(r.data);
+          setInstLoad(st);
+        }
+      };
+
+      const instRowOf = function(id) {
+        const base = instRows.filter(function(r) { return r.student_id === id; })[0] || {};
+        return Object.assign({}, base, instDrafts[id] || {});
+      };
+      const setInstDraft = function(id, patch) {
+        setInstDrafts(function(prev) {
+          return Object.assign({}, prev, { [id]: Object.assign({}, prev[id] || {}, patch) });
+        });
+      };
+      const instPayload = function(r, publish) {
+        const out = { student_id: r.student_id, name: r.name || '', class_no: r.class_no || guessClassFromId(r.student_id) || null, instrument: r.instrument || '', comment: r.comment || '', published: publish === undefined ? !!r.published : publish };
+        INST_ITEMS.forEach(function(it) { out[it.key] = isNum(r[it.key]) ? r[it.key] : null; });
+        return out;
+      };
+      // 여러 줄 저장 (rows: 화면의 값). publish: true/false/undefined(그대로)
+      const saveInstRows = async function(rows, publish, okMsg) {
+        if (!rows.length || instBusy) return;
+        if (!cloudReady()) { showToast(SERVER_DOWN_MSG, 6000); return; }
+        setInstBusy(true);
+        try {
+          const r = await teacherRpc('teacher_save_inst', { p_rows: rows.map(function(x) { return instPayload(x, publish); }) }, 30000);
+          const st = loadStateOf(r);
+          if (st === 'relogin') { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+          if (st === 'missing') { showToast('서버에 기악 점수 기능이 아직 없어요. 추가 기능 SQL을 실행해 주세요.', 7000); return; }
+          if (st !== 'ok' || r.data !== 'ok') { showToast('저장하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return; }
+          const ids = rows.map(function(x) { return x.student_id; });
+          setInstDrafts(function(prev) { const up = Object.assign({}, prev); ids.forEach(function(id) { delete up[id]; }); return up; });
+          await loadInst();
+          showToast(okMsg || (rows.length + '명 점수를 저장했습니다.'), 3500);
+        } finally {
+          setInstBusy(false);
+        }
+      };
+      const addInstStudent = async function() {
+        const id = String(instNew.id || '').trim(), name = String(instNew.name || '').trim();
+        if (!ID_RULE.test(id)) { showToast('학번은 숫자 4~5자리로 입력해 주세요.'); return; }
+        if (!name) { showToast('이름을 입력해 주세요.'); return; }
+        if (instRows.some(function(r) { return r.student_id === id; })) { showToast('이미 목록에 있는 학번입니다.'); return; }
+        await saveInstRows([{ student_id: id, name: name, class_no: guessClassFromId(id), published: false }], false, name + ' 학생을 추가했습니다.');
+        setInstNew({ id: '', name: '' });
+      };
+
+      // =========================================================
+      // [생활기록부 점검]
+      // =========================================================
+      const loadRecords = async function() {
+        const u = currentUserRef.current;
+        if (!u || !cloudReady()) return;
+        setRecLoad('loading');
+        if (u.role === 'teacher') {
+          const r = await teacherRpc('teacher_list_records', {});
+          const st = r.noToken ? await noTokenState() : loadStateOf(r);
+          if (st === 'ok') {
+            const m = {};
+            ((r.data && r.data.notes) || []).forEach(function(n) { m[n.student_id] = n; });
+            setRecNotes(m);
+            setRecRequests((r.data && r.data.requests) || []);
+          }
+          setRecLoad(st);
+          // 학생 이름을 쓰려고 기악 점수 명단도 함께 불러옴
+          if (st === 'ok' && !instRows.length) {
+            const ri = await teacherRpc('teacher_list_inst', {});
+            if (loadStateOf(ri) === 'ok') setInstRows((ri.data && ri.data.rows) || []);
+          }
+        } else {
+          const r = await studentRpc('student_get_record', {});
+          const st = r.noToken ? await noTokenState() : loadStateOf(r);
+          if (st === 'ok') setRecMine(r.data);
+          setRecLoad(st);
+        }
+      };
+
+      const saveRecordRows = async function(rows, okMsg) {
+        if (!rows.length || recBusy) return;
+        if (!cloudReady()) { showToast(SERVER_DOWN_MSG, 6000); return; }
+        setRecBusy(true);
+        try {
+          const r = await teacherRpc('teacher_save_records', { p_rows: rows }, 30000);
+          const st = loadStateOf(r);
+          if (st === 'relogin') { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+          if (st === 'missing') { showToast('서버에 생활기록부 기능이 아직 없어요. 추가 기능 SQL을 실행해 주세요.', 7000); return; }
+          if (st !== 'ok' || r.data !== 'ok') { showToast('저장하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return; }
+          const ids = rows.map(function(x) { return x.student_id; });
+          setRecDrafts(function(prev) { const up = Object.assign({}, prev); ids.forEach(function(id) { delete up[id]; }); return up; });
+          await loadRecords();
+          showToast(okMsg || (rows.length + '명의 생활기록부 문장을 저장했습니다.'), 3500);
+        } finally {
+          setRecBusy(false);
+        }
+      };
+
+      // 엑셀에서 복사한 "학번 [탭] 문장" 줄들을 읽어 고치는 중 칸에 채움 (저장은 [변경 모두 저장])
+      const applyBulkPaste = function() {
+        const lines = String(bulkText || '').split(/\r?\n/);
+        const found = {};
+        let bad = 0;
+        // 엑셀 칸 안의 줄바꿈은 "..." 로 감싸져 복사되므로 따옴표 안의 줄바꿈을 이어 붙임
+        const rows = [];
+        let buf = null;
+        lines.forEach(function(line) {
+          if (buf !== null) {
+            buf += '\n' + line;
+            if ((buf.match(/"/g) || []).length % 2 === 0) { rows.push(buf); buf = null; }
+            return;
+          }
+          const tab = line.indexOf('\t');
+          if (tab !== -1 && line.slice(tab + 1).charAt(0) === '"' && (line.slice(tab + 1).match(/"/g) || []).length % 2 === 1) { buf = line; return; }
+          rows.push(line);
+        });
+        if (buf !== null) rows.push(buf);
+        rows.forEach(function(line) {
+          if (!line.trim()) return;
+          const tab = line.indexOf('\t');
+          const id = (tab === -1 ? '' : line.slice(0, tab)).trim();
+          let body = tab === -1 ? '' : line.slice(tab + 1);
+          // 셋째 칸 이후(이름 등)가 있으면 맨 끝 칸을 문장으로 봄
+          if (body.indexOf('\t') !== -1 && !/^"/.test(body)) body = body.split('\t').pop();
+          body = body.trim();
+          if (/^".*"$/.test(body.replace(/\n/g, ' '))) body = body.slice(1, -1).replace(/""/g, '"');
+          if (!ID_RULE.test(id) || !body) { bad++; return; }
+          found[id] = body;
+        });
+        const n = Object.keys(found).length;
+        if (!n) { showToast('읽을 수 있는 줄이 없어요. 엑셀에서 [학번] [문장] 두 칸을 함께 복사해 붙여 넣어 주세요.', 6000); return; }
+        setRecDrafts(function(prev) {
+          const up = Object.assign({}, prev);
+          Object.keys(found).forEach(function(id) { up[id] = found[id]; });
+          return up;
+        });
+        setShowBulkPaste(false);
+        setBulkText('');
+        showToast(n + '명의 문장을 불러왔어요' + (bad ? ' (읽지 못한 줄 ' + bad + '개)' : '') + '. 확인한 뒤 [변경 모두 저장]을 눌러 주세요.', 7000);
+      };
+
+      const resolveRequest = async function(req, status) {
+        if (recBusy) return;
+        setRecBusy(true);
+        try {
+          const reply = recReplies[req.id] !== undefined ? recReplies[req.id] : (req.reply || '');
+          const r = await teacherRpc('teacher_resolve_request', { p_id: req.id, p_status: status, p_reply: reply });
+          const st = loadStateOf(r);
+          if (st === 'relogin') { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+          if (st !== 'ok') { showToast('저장하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return; }
+          await loadRecords();
+          showToast('요청을 "' + status + '"(으)로 처리했습니다.');
+        } finally {
+          setRecBusy(false);
+        }
+      };
+
+      const submitRequest = async function() {
+        if (recBusy) return;
+        const body = String(reqForm.body || '').trim();
+        if (body.length < 2) { showToast('어느 부분을 어떻게 고치면 좋을지 적어 주세요.'); return; }
+        if (!cloudReady()) { showToast(SERVER_DOWN_MSG, 6000); return; }
+        setRecBusy(true);
+        try {
+          const r = await studentRpc('student_add_request', { p_kind: reqForm.kind, p_body: body });
+          const st = loadStateOf(r);
+          if (st === 'relogin') { showToast('보안을 위해 다시 로그인해 주세요.', 5000); return; }
+          if (st !== 'ok') { showToast('보내지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return; }
+          if (r.data === 'no_note') { showToast('아직 선생님이 올린 생활기록부 내용이 없어요.'); return; }
+          if (r.data === 'too_many') { showToast('처리를 기다리는 요청이 너무 많아요. 선생님이 확인한 뒤 다시 보내 주세요.', 5000); return; }
+          if (r.data !== 'ok') { showToast('내용을 다시 확인해 주세요. (2~2000자)'); return; }
+          setReqForm({ kind: reqForm.kind, body: '' });
+          await loadRecords();
+          showToast('선생님께 보냈어요. 처리 결과는 아래 목록에서 확인할 수 있어요. 📨', 4500);
+        } finally {
+          setRecBusy(false);
+        }
+      };
+
+      // 탭을 열 때 불러오기
+      const tabLoadKey = mainTab + '|' + (currentUser ? currentUser.role + ':' + currentUser.id + ':' + (currentUser.token ? 1 : 0) : '') + '|' + serverStatus;
+      useEffect(function() {
+        if (!currentUser || serverStatus !== 'online') return;
+        if (mainTab === 'inst') loadInst();
+        if (mainTab === 'record') loadRecords();
+      }, [tabLoadKey]);
 
       // [엑셀 다운로드] 서버의 최신 기록으로 4개 시트를 담은 .xlsx 파일 만들기
       const [excelBusy, setExcelBusy] = useState(false);
@@ -3323,6 +3723,325 @@
       };
 
       // ---------------------------------------------------------
+      // 새 탭 공통: 로그인 안내 · 다시 로그인 · 준비 중
+      // ---------------------------------------------------------
+      const tabNotice = function(icon, title, body, action) {
+        return e('div', { className: 'max-w-3xl mx-auto p-6 rounded-3xl bg-white border border-slate-200 shadow-sm text-center space-y-2' },
+          e('i', { className: 'fa-solid ' + icon + ' text-2xl text-slate-400' }),
+          e('p', { className: 'text-sm font-black text-slate-800' }, title),
+          body && e('p', { className: 'text-xs text-slate-500 leading-relaxed' }, body),
+          action || null
+        );
+      };
+      const loadNotice = function(st, reload) {
+        if (st === 'loading' || st === 'idle') return tabNotice('fa-spinner fa-spin', '불러오는 중…');
+        if (st === 'relogin') return tabNotice('fa-lock', '보안을 위해 한 번 더 로그인해 주세요.', '이 탭은 개인 정보가 있어서, 로그인할 때 받은 확인 정보가 있어야 볼 수 있어요.',
+          e('button', { onClick: handleLogout, className: 'mt-2 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold' }, '로그아웃 후 다시 로그인하기'));
+        if (st === 'missing') return tabNotice('fa-screwdriver-wrench', '아직 준비 중이에요.', currentUser && currentUser.role === 'teacher' ? '서버에 이 기능이 아직 없어요. 공연평가_추가기능_SQL.sql을 실행해 주세요.' : '선생님이 준비를 마치면 볼 수 있어요.');
+        if (st === 'offline') return tabNotice('fa-plug-circle-xmark', '서버 응답이 없어요.', '서버가 돌아오면 다시 불러올게요.');
+        if (st === 'error') return tabNotice('fa-triangle-exclamation', '불러오지 못했어요.', null, e('button', { onClick: reload, className: 'mt-2 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold' }, '다시 시도'));
+        return null;
+      };
+      const loginFirst = function(what) {
+        return tabNotice('fa-arrow-up', '로그인하면 ' + what + '을(를) 볼 수 있어요.', '위쪽에서 학번과 비밀번호로 로그인해 주세요.');
+      };
+      const classPicker = function(value, onPick, withAll) {
+        const opts = (withAll ? [['all', '전체']] : []).concat(CLASSES.map(function(c) { return [String(c), c + '반']; }));
+        return e('div', { className: 'flex flex-wrap gap-1.5' }, opts.map(function(o) {
+          return e('button', { key: o[0], onClick: function() { onPick(o[0]); }, className: 'px-3 py-1.5 rounded-lg text-xs font-bold ' + (String(value) === o[0] ? 'bg-purple-900 text-white' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50') }, o[1]);
+        }));
+      };
+      const classOfId = function(id, row) {
+        return (row && row.class_no) || guessClassFromId(id) || (allSubmissions[id] && allSubmissions[id].classNo) || null;
+      };
+
+      // ---------------------------------------------------------
+      // [악곡 해석·악기 표현·비평] 탭
+      // ---------------------------------------------------------
+      const renderInstTab = function() {
+        if (!currentUser) return loginFirst('악곡 해석·악기 표현·비평 점수');
+        const nt = loadNotice(instLoad, loadInst);
+        if (nt) return nt;
+        return currentUser.role === 'teacher' ? renderInstTeacher() : renderInstStudent();
+      };
+
+      const renderInstStudent = function() {
+        const m = instMine || {};
+        if (m.status === 'none') return tabNotice('fa-circle-question', '내 점수 기록이 없어요.', '학번이 맞는지 확인하고, 계속 안 보이면 선생님께 말씀드려 주세요.');
+        if (m.status === 'pending') return tabNotice('fa-hourglass-half', '선생님이 점수를 확인하고 있어요.', '확인이 끝나면 여기에서 점수를 볼 수 있어요.');
+        const r = m.row || {};
+        const sum = instSum(r), fin = instFinal(r);
+        return e('div', { className: 'max-w-3xl mx-auto space-y-4' },
+          e('div', { className: 'rounded-3xl bg-gradient-to-br from-sky-700 to-indigo-700 text-white p-5 shadow-lg' },
+            e('p', { className: 'text-xs font-bold text-sky-100' }, '2학년 음악 기악 수행평가'),
+            e('h2', { className: 'text-xl font-black mt-1' }, '악곡 해석 · 악기 표현 · 비평'),
+            e('p', { className: 'text-xs text-sky-100 mt-1' }, '이미 수행한 활동을 선생님이 채점한 결과예요. 따로 할 일은 없어요.')
+          ),
+          e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 space-y-3 shadow-sm' },
+            e('div', { className: 'flex items-center justify-between' },
+              e('p', { className: 'text-sm font-black text-slate-900' }, '내 점수'),
+              r.instrument && e('span', { className: 'text-xs font-bold px-2.5 py-1 rounded-full bg-sky-50 text-sky-800 border border-sky-200' }, '연주한 악기: ' + r.instrument)
+            ),
+            e('div', { className: 'divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden' },
+              INST_ITEMS.map(function(it) {
+                return e('div', { key: it.key, className: 'px-3 py-2.5 flex items-center justify-between text-xs' },
+                  e('span', null, e('b', { className: 'text-slate-800' }, it.label), e('span', { className: 'text-2xs text-slate-400 ml-1.5' }, it.desc)),
+                  isNum(r[it.key]) ? e('span', { className: 'font-black text-slate-900' }, r[it.key], e('span', { className: 'text-2xs font-bold text-slate-400 ml-0.5' }, '/ ' + it.max)) : e('span', { className: 'text-slate-400 font-bold' }, '0')
+                );
+              })
+            ),
+            e('div', { className: 'flex items-center justify-between px-3 py-2.5 rounded-xl bg-slate-900 text-white' },
+              e('span', { className: 'text-xs font-bold' }, '최종 점수'),
+              e('span', { className: 'text-xl font-black' }, fin, e('span', { className: 'text-xs font-bold text-slate-300 ml-1' }, '/ 100점'))
+            ),
+            e('p', { className: 'text-2xs text-slate-500 leading-relaxed' }, '네 항목을 더한 점수는 ' + sum + '점이에요. 곡 난이도에 보너스 5점이 있어 합계는 최대 105점까지 나올 수 있고, 최종 점수는 100점을 넘으면 100점, 40점보다 낮으면 40점으로 정해져요.'),
+            r.comment && e('div', { className: 'p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs' },
+              e('p', { className: 'font-bold text-sky-900 mb-1' }, '선생님 코멘트'),
+              e('p', { className: 'whitespace-pre-wrap text-slate-700' }, r.comment)
+            )
+          )
+        );
+      };
+
+      const scoreOpt = function(it, value, onChange) {
+        const opts = [];
+        for (let v = it.max; v >= 0; v -= it.step) opts.push(v);
+        const odd = isNum(value) && opts.indexOf(value) === -1;
+        return e('select', {
+          value: isNum(value) ? String(value) : '',
+          onChange: function(ev) { onChange(ev.target.value === '' ? null : Number(ev.target.value)); },
+          className: 'w-16 p-1 border border-slate-300 rounded text-xs font-bold bg-white'
+        },
+          e('option', { value: '' }, '–'),
+          odd && e('option', { value: String(value) }, value),
+          opts.map(function(v) { return e('option', { key: v, value: String(v) }, v); })
+        );
+      };
+
+      const renderInstTeacher = function() {
+        const rows = instRows.filter(function(r) { return instClass === 'all' || String(classOfId(r.student_id, r)) === instClass; })
+          .map(function(r) { return instRowOf(r.student_id); });
+        const dirtyIds = Object.keys(instDrafts);
+        const publishedN = rows.filter(function(r) { return r.published; }).length;
+        return e('div', { className: 'space-y-4' },
+          e('div', { className: 'bg-gradient-to-r from-sky-800 to-indigo-900 rounded-3xl p-5 text-white shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-3' },
+            e('div', null,
+              e('h2', { className: 'text-lg font-black' }, '악곡 해석 · 악기 표현 · 비평 채점'),
+              e('p', { className: 'text-xs text-sky-100 mt-1 leading-relaxed' }, '악기 연주 40 + 곡 난이도 25(보너스 5 포함) + 분석·계획 20 + 자기 비평 20 · 최종 = 합계를 40~100점으로 맞춤', e('br'), '학생에게는 [확인·공개]한 점수만 보여요. 파일 점수를 미리 넣어 두었으니 확인한 뒤 공개해 주세요.')
+            ),
+            e('div', { className: 'flex flex-wrap gap-2' },
+              e('button', { onClick: loadInst, className: 'px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold' }, '새로고침'),
+              e('button', { onClick: function() { saveInstRows(dirtyIds.map(function(id) { return instRowOf(id); }), undefined); }, disabled: !dirtyIds.length || instBusy, className: 'px-3 py-2 rounded-xl text-xs font-bold ' + (dirtyIds.length ? 'bg-amber-500 hover:bg-amber-600' : 'bg-white/10 text-white/50 cursor-not-allowed') }, instBusy ? '저장 중…' : '변경 모두 저장 (' + dirtyIds.length + ')'),
+              e('button', { onClick: function() {
+                const target = rows.filter(function(r) { return !r.published || instDrafts[r.student_id]; });
+                if (!target.length) { showToast('이 목록은 이미 모두 공개되어 있어요.'); return; }
+                if (!window.confirm((instClass === 'all' ? '전체' : instClass + '반') + ' 학생 ' + target.length + '명의 점수를 확인·공개할까요?\n공개하면 학생 화면에 점수가 보여요.')) return;
+                saveInstRows(target, true, target.length + '명의 점수를 공개했습니다. ✅');
+              }, disabled: instBusy, className: 'px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-xs font-bold' }, '이 목록 모두 확인·공개')
+            )
+          ),
+          e('div', { className: 'flex flex-wrap items-center gap-2' },
+            classPicker(instClass, setInstClass, true),
+            e('span', { className: 'ml-auto text-2xs text-slate-500' }, rows.length + '명 · 공개 ' + publishedN + '명 · 저장 안 된 변경 ' + dirtyIds.length + '명')
+          ),
+          e('div', { className: 'bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-auto' },
+            e('table', { className: 'w-full text-xs' },
+              e('thead', null, e('tr', { className: 'bg-slate-50 border-b border-slate-200 whitespace-nowrap text-left' },
+                e('th', { className: 'py-2 px-2' }, '학번'), e('th', { className: 'px-2' }, '이름'), e('th', { className: 'px-2' }, '연주 악기'),
+                INST_ITEMS.map(function(it) { return e('th', { key: it.key, className: 'px-2 text-center' }, it.label, e('br'), e('span', { className: 'text-2xs text-slate-400' }, '(' + it.max + ')')); }),
+                e('th', { className: 'px-2 text-center' }, '합계'), e('th', { className: 'px-2 text-center' }, '최종'),
+                e('th', { className: 'px-2' }, '학생에게 한마디 (선택)'), e('th', { className: 'px-2 text-center' }, '공개')
+              )),
+              e('tbody', { className: 'divide-y divide-slate-100' },
+                rows.length === 0 ? e('tr', null, e('td', { colSpan: 11, className: 'py-8 text-center text-slate-400' }, '학생이 없습니다.')) :
+                rows.map(function(r) {
+                  const id = r.student_id;
+                  const dirty = !!instDrafts[id];
+                  const set = function(patch) { setInstDraft(id, patch); };
+                  return e('tr', { key: id, className: 'whitespace-nowrap ' + (dirty ? 'bg-amber-50' : '') },
+                    e('td', { className: 'py-1.5 px-2 font-mono font-bold' }, id),
+                    e('td', { className: 'px-2' }, r.name),
+                    e('td', { className: 'px-2' }, e('input', { value: r.instrument || '', onChange: function(ev) { set({ instrument: ev.target.value }); }, className: 'w-20 p-1 border border-slate-300 rounded text-xs' })),
+                    INST_ITEMS.map(function(it) { return e('td', { key: it.key, className: 'px-2 text-center' }, scoreOpt(it, r[it.key], function(v) { const p0 = {}; p0[it.key] = v; set(p0); })); }),
+                    e('td', { className: 'px-2 text-center font-bold' }, instSum(r)),
+                    e('td', { className: 'px-2 text-center font-black text-indigo-700' }, instFinal(r)),
+                    e('td', { className: 'px-2' }, e('input', { value: r.comment || '', placeholder: '비워 두어도 돼요', onChange: function(ev) { set({ comment: ev.target.value }); }, className: 'w-44 p-1 border border-slate-300 rounded text-xs' })),
+                    e('td', { className: 'px-2 text-center' },
+                      r.published
+                        ? (dirty
+                            ? e('button', { onClick: function() { saveInstRows([r], true, r.name + ' 학생 점수를 저장했습니다. (공개 유지)'); }, className: 'px-2 py-1 rounded bg-amber-500 text-white text-2xs font-bold' }, '저장 (공개 유지)')
+                            : e('button', { onClick: function() { saveInstRows([r], false, r.name + ' 학생 점수 공개를 취소했습니다.'); }, title: '누르면 공개 취소', className: 'px-2 py-1 rounded bg-emerald-600 text-white text-2xs font-bold' }, '공개됨 · 취소'))
+                        : e('button', { onClick: function() { saveInstRows([r], true, r.name + ' 학생 점수를 공개했습니다.'); }, className: 'px-2 py-1 rounded border border-emerald-500 text-emerald-700 text-2xs font-bold hover:bg-emerald-50' }, '확인·공개')
+                    )
+                  );
+                })
+              )
+            )
+          ),
+          e('div', { className: 'flex flex-wrap items-center gap-2 text-xs bg-white rounded-2xl border border-slate-200 p-3' },
+            e('span', { className: 'font-bold text-slate-700' }, '명단에 없는 학생 추가:'),
+            e('input', { value: instNew.id, placeholder: '학번', onChange: function(ev) { setInstNew(Object.assign({}, instNew, { id: ev.target.value })); }, className: 'w-20 p-1.5 border rounded' }),
+            e('input', { value: instNew.name, placeholder: '이름', onChange: function(ev) { setInstNew(Object.assign({}, instNew, { name: ev.target.value })); }, className: 'w-24 p-1.5 border rounded' }),
+            e('button', { onClick: addInstStudent, className: 'px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold' }, '추가')
+          )
+        );
+      };
+
+      // ---------------------------------------------------------
+      // [생활기록부 점검] 탭
+      // ---------------------------------------------------------
+      const renderRecordTab = function() {
+        if (!currentUser) return loginFirst('내 생활기록부 문장');
+        const nt = loadNotice(recLoad, loadRecords);
+        if (nt) return nt;
+        return currentUser.role === 'teacher' ? renderRecordTeacher() : renderRecordStudent();
+      };
+
+      const reqStatusBadge = function(st) {
+        const cls = st === '반영' ? 'bg-emerald-100 text-emerald-800' : st === '반영 안 함' ? 'bg-slate-200 text-slate-700' : 'bg-amber-100 text-amber-800';
+        return e('span', { className: 'text-2xs font-black px-2 py-0.5 rounded-full ' + cls }, st === '대기' ? '확인 대기' : st);
+      };
+      const fmtTime = function(t) { try { return t ? new Date(t).toLocaleString('ko-KR') : ''; } catch (err) { return ''; } };
+
+      const renderRecordStudent = function() {
+        const m = recMine || {};
+        const note = m.note;
+        const reqs = m.requests || [];
+        return e('div', { className: 'max-w-3xl mx-auto space-y-4' },
+          e('div', { className: 'rounded-3xl bg-gradient-to-br from-emerald-700 to-teal-700 text-white p-5 shadow-lg' },
+            e('h2', { className: 'text-xl font-black' }, '생활기록부 점검'),
+            e('p', { className: 'text-xs text-emerald-50 mt-1 leading-relaxed' }, '선생님이 작성한 내 음악 과목 세부능력 및 특기사항이에요. 사실과 다른 내용이나 오탈자가 있으면 아래에서 알려 주세요. 이 내용은 나만 볼 수 있어요.')
+          ),
+          e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-2' },
+            e('div', { className: 'flex items-center justify-between' },
+              e('p', { className: 'text-sm font-black text-slate-900' }, '내 생활기록부 문장'),
+              note && e('span', { className: 'text-2xs text-slate-400' }, '마지막 수정: ' + fmtTime(note.updated_at))
+            ),
+            note && note.body
+              ? e('p', { className: 'whitespace-pre-wrap text-sm leading-relaxed text-slate-800 p-3 rounded-xl bg-slate-50 border border-slate-100' }, note.body)
+              : e('p', { className: 'text-xs text-slate-400 p-3 rounded-xl bg-slate-50' }, '선생님이 아직 내용을 올리지 않았어요.')
+          ),
+          note && note.body && e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-2.5' },
+            e('p', { className: 'text-sm font-black text-slate-900' }, '선생님께 요청하기'),
+            e('div', { className: 'flex gap-2' }, ['수정 요청', '오탈자'].map(function(k) {
+              return e('button', { key: k, type: 'button', onClick: function() { setReqForm(Object.assign({}, reqForm, { kind: k })); }, className: 'px-3 py-1.5 rounded-lg text-xs font-bold border ' + (reqForm.kind === k ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-slate-300 text-slate-700') }, k);
+            })),
+            e('textarea', { rows: 3, value: reqForm.body, onChange: function(ev) { setReqForm(Object.assign({}, reqForm, { body: ev.target.value })); },
+              placeholder: reqForm.kind === '오탈자' ? '예) 둘째 줄 "연주햇다" → "연주했다"' : '예) 제가 연주한 악기는 칼림바가 아니라 우쿨렐레예요.',
+              className: 'w-full p-3 border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-400' }),
+            e('div', { className: 'flex justify-end' },
+              e('button', { onClick: submitRequest, disabled: recBusy, className: 'px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold ' + (recBusy ? 'opacity-60 cursor-wait' : '') }, recBusy ? '보내는 중…' : '선생님께 보내기'))
+          ),
+          reqs.length > 0 && e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-2' },
+            e('p', { className: 'text-sm font-black text-slate-900' }, '내가 보낸 요청'),
+            reqs.map(function(q) {
+              return e('div', { key: q.id, className: 'p-3 rounded-xl border border-slate-200 space-y-1 text-xs' },
+                e('div', { className: 'flex items-center gap-2 flex-wrap' },
+                  e('span', { className: 'text-2xs font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700' }, q.kind),
+                  reqStatusBadge(q.status),
+                  e('span', { className: 'text-2xs text-slate-400 ml-auto' }, fmtTime(q.created_at))
+                ),
+                e('p', { className: 'whitespace-pre-wrap text-slate-700' }, q.body),
+                q.reply && e('p', { className: 'whitespace-pre-wrap text-emerald-800 bg-emerald-50 rounded-lg p-2' }, e('b', null, '선생님: '), q.reply)
+              );
+            })
+          )
+        );
+      };
+
+      const renderRecordTeacher = function() {
+        // 명단: 기악 점수 명단 + 사이트 등록 학생 + 문장이 있는 학생
+        const names = {};
+        instRows.forEach(function(r) { names[r.student_id] = r.name; });
+        Object.keys(allSubmissions).forEach(function(id) { if (allSubmissions[id] && !names[id]) names[id] = allSubmissions[id].studentName || ''; });
+        Object.keys(recNotes).concat(Object.keys(recDrafts)).forEach(function(id) { if (names[id] === undefined) names[id] = ''; });
+        const ids = Object.keys(names).filter(function(id) { return recClass === 'all' || String(classOfId(id, instRows.filter(function(r) { return r.student_id === id; })[0])) === recClass; })
+          .sort(function(a, b) { return a.localeCompare(b, 'ko', { numeric: true }); });
+        const dirtyIds = Object.keys(recDrafts);
+        const pendingBy = {};
+        recRequests.forEach(function(q) { if (q.status === '대기') pendingBy[q.student_id] = (pendingBy[q.student_id] || 0) + 1; });
+        const reqs = recRequests.filter(function(q) { return recReqFilter === '전체' || q.status === recReqFilter; });
+        return e('div', { className: 'space-y-4' },
+          e('div', { className: 'bg-gradient-to-r from-emerald-800 to-teal-900 rounded-3xl p-5 text-white shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-3' },
+            e('div', null,
+              e('h2', { className: 'text-lg font-black' }, '생활기록부 점검'),
+              e('p', { className: 'text-xs text-emerald-50 mt-1' }, '학생별 세특 문장을 입력하면 학생은 자기 문장만 보고 수정 요청·오탈자를 보낼 수 있어요.')
+            ),
+            e('div', { className: 'flex flex-wrap gap-2' },
+              e('button', { onClick: loadRecords, className: 'px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold' }, '새로고침'),
+              e('button', { onClick: function() { setShowBulkPaste(true); }, className: 'px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold' }, '엑셀에서 한꺼번에 붙여넣기'),
+              e('button', { onClick: function() { saveRecordRows(dirtyIds.map(function(id) { return { student_id: id, body: recDrafts[id] }; })); }, disabled: !dirtyIds.length || recBusy, className: 'px-3 py-2 rounded-xl text-xs font-bold ' + (dirtyIds.length ? 'bg-amber-500 hover:bg-amber-600' : 'bg-white/10 text-white/50 cursor-not-allowed') }, recBusy ? '저장 중…' : '변경 모두 저장 (' + dirtyIds.length + ')')
+            )
+          ),
+          // 요청 목록
+          e('div', { className: 'bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-2' },
+            e('div', { className: 'flex items-center gap-2 flex-wrap' },
+              e('p', { className: 'text-sm font-black text-slate-900' }, '학생 요청'),
+              ['대기', '반영', '반영 안 함', '전체'].map(function(f) {
+                const n = f === '전체' ? recRequests.length : recRequests.filter(function(q) { return q.status === f; }).length;
+                return e('button', { key: f, onClick: function() { setRecReqFilter(f); }, className: 'px-2.5 py-1 rounded-lg text-2xs font-bold ' + (recReqFilter === f ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600') }, (f === '대기' ? '확인 대기' : f) + ' ' + n);
+              })
+            ),
+            reqs.length === 0 ? e('p', { className: 'text-xs text-slate-400 py-3' }, '해당하는 요청이 없어요.') :
+            reqs.map(function(q) {
+              return e('div', { key: q.id, className: 'p-3 rounded-xl border ' + (q.status === '대기' ? 'border-amber-300 bg-amber-50' : 'border-slate-200') + ' space-y-1.5 text-xs' },
+                e('div', { className: 'flex items-center gap-2 flex-wrap' },
+                  e('b', null, q.student_id + ' ' + (names[q.student_id] || '')),
+                  e('span', { className: 'text-2xs font-bold px-2 py-0.5 rounded-full bg-white border border-slate-200' }, q.kind),
+                  reqStatusBadge(q.status),
+                  e('span', { className: 'text-2xs text-slate-400 ml-auto' }, fmtTime(q.created_at))
+                ),
+                e('p', { className: 'whitespace-pre-wrap text-slate-800' }, q.body),
+                e('div', { className: 'flex flex-col sm:flex-row gap-1.5' },
+                  e('input', { value: recReplies[q.id] !== undefined ? recReplies[q.id] : (q.reply || ''), placeholder: '학생에게 보일 답변 (선택)', onChange: function(ev) { const up = Object.assign({}, recReplies); up[q.id] = ev.target.value; setRecReplies(up); }, className: 'flex-1 p-1.5 border border-slate-300 rounded text-xs bg-white' }),
+                  e('button', { onClick: function() { resolveRequest(q, '반영'); }, className: 'px-2.5 py-1.5 rounded bg-emerald-600 text-white text-2xs font-bold' }, '반영함'),
+                  e('button', { onClick: function() { resolveRequest(q, '반영 안 함'); }, className: 'px-2.5 py-1.5 rounded bg-slate-600 text-white text-2xs font-bold' }, '반영 안 함'),
+                  q.status !== '대기' && e('button', { onClick: function() { resolveRequest(q, '대기'); }, className: 'px-2.5 py-1.5 rounded border border-slate-300 text-2xs font-bold' }, '대기로')
+                )
+              );
+            })
+          ),
+          e('div', { className: 'flex flex-wrap items-center gap-2' },
+            classPicker(recClass, setRecClass, true),
+            e('span', { className: 'ml-auto text-2xs text-slate-500' }, ids.length + '명 · 문장 입력 ' + ids.filter(function(id) { return (recDrafts[id] !== undefined ? recDrafts[id] : (recNotes[id] && recNotes[id].body)) ; }).length + '명')
+          ),
+          e('div', { className: 'space-y-2' },
+            ids.map(function(id) {
+              const saved = (recNotes[id] && recNotes[id].body) || '';
+              const val = recDrafts[id] !== undefined ? recDrafts[id] : saved;
+              const dirty = recDrafts[id] !== undefined && recDrafts[id] !== saved;
+              return e('div', { key: id, className: 'bg-white rounded-xl border ' + (dirty ? 'border-amber-300 bg-amber-50' : 'border-slate-200') + ' p-3 space-y-1.5' },
+                e('div', { className: 'flex items-center gap-2 flex-wrap text-xs' },
+                  e('b', { className: 'font-mono' }, id), e('b', null, names[id] || ''),
+                  pendingBy[id] && e('span', { className: 'text-2xs font-black px-2 py-0.5 rounded-full bg-rose-500 text-white' }, '요청 ' + pendingBy[id]),
+                  dirty && e('span', { className: 'text-2xs font-bold text-amber-700' }, '저장 안 됨'),
+                  e('span', { className: 'ml-auto text-2xs text-slate-400' }, val.length + '자 · ' + byteLen(val) + '바이트')
+                ),
+                e('textarea', { rows: 3, value: val, placeholder: '세부능력 및 특기사항 문장', onChange: function(ev) {
+                  const v = ev.target.value;
+                  setRecDrafts(function(prev) { const up = Object.assign({}, prev); if (v === saved) delete up[id]; else up[id] = v; return up; });
+                }, className: 'w-full p-2 border border-slate-300 rounded-lg text-xs leading-relaxed bg-white' })
+              );
+            })
+          ),
+          showBulkPaste && e('div', { className: 'fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm' },
+            e('div', { className: 'bg-white rounded-3xl p-6 max-w-2xl w-full space-y-3 shadow-2xl text-xs' },
+              e('div', { className: 'flex items-center justify-between' },
+                e('h3', { className: 'text-sm font-black' }, '엑셀에서 한꺼번에 붙여넣기'),
+                e('button', { onClick: function() { setShowBulkPaste(false); }, className: 'text-slate-400' }, e('i', { className: 'fa-solid fa-xmark text-lg' }))
+              ),
+              e('p', { className: 'text-slate-600 leading-relaxed' }, '엑셀에서 [학번] 칸과 [문장] 칸을 나란히 두고 두 열을 함께 복사해 아래에 붙여 넣으세요. (학번·이름·문장 세 칸이면 마지막 칸을 문장으로 읽어요) 불러온 뒤 확인하고 [변경 모두 저장]을 눌러야 저장돼요.'),
+              e('textarea', { rows: 12, value: bulkText, onChange: function(ev) { setBulkText(ev.target.value); }, placeholder: '2501\t칼림바로 러브 미 텐더를 연주하며…\n2503\t…', className: 'w-full p-2 border border-slate-300 rounded-lg font-mono' }),
+              e('div', { className: 'flex justify-end gap-2' },
+                e('button', { onClick: function() { setShowBulkPaste(false); }, className: 'px-3 py-2 rounded-xl border font-bold' }, '취소'),
+                e('button', { onClick: applyBulkPaste, className: 'px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold' }, '불러오기')
+              )
+            )
+          )
+        );
+      };
+
+      // ---------------------------------------------------------
       // 전체 화면
       // ---------------------------------------------------------
       return e('div', { className: 'min-h-screen flex flex-col' },
@@ -3398,6 +4117,16 @@
                 e('i', { className: 'fa-solid fa-music text-violet-600' }),
                 e('span', null, '공연 활동 및 모둠 상호평가')
               ),
+              e('button', { onClick: function() { setMainTab('inst'); }, className: 'flex items-center gap-2 py-3 px-3.5 text-xs sm:text-sm font-bold border-b-2 transition ' + (mainTab === 'inst' ? 'border-sky-600 text-sky-700 bg-white' : 'border-transparent text-slate-600') },
+                e('i', { className: 'fa-solid fa-guitar text-sky-600' }),
+                e('span', null, '악곡 해석·악기 표현·비평')
+              ),
+              e('button', { onClick: function() { setMainTab('record'); }, className: 'flex items-center gap-2 py-3 px-3.5 text-xs sm:text-sm font-bold border-b-2 transition ' + (mainTab === 'record' ? 'border-emerald-600 text-emerald-700 bg-white' : 'border-transparent text-slate-600') },
+                e('i', { className: 'fa-solid fa-file-pen text-emerald-600' }),
+                e('span', null, '생활기록부 점검'),
+                currentUser && currentUser.role === 'teacher' && recRequests.filter(function(q) { return q.status === '대기'; }).length > 0 &&
+                  e('span', { className: 'ml-1 px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-2xs font-black' }, recRequests.filter(function(q) { return q.status === '대기'; }).length)
+              ),
               currentUser && currentUser.role === 'teacher' && e('button', { onClick: function() { setMainTab('teacher_dash'); fetchSubmissionsFromCloud(); }, className: 'flex items-center gap-2 py-3 px-3.5 text-xs sm:text-sm font-bold border-b-2 transition ml-auto ' + (mainTab === 'teacher_dash' ? 'border-purple-600 text-purple-700 bg-white' : 'border-transparent text-slate-600') },
                 e('i', { className: 'fa-solid fa-user-shield text-purple-600' }),
                 e('span', null, '교사 평가 관리 대시보드')
@@ -3472,6 +4201,8 @@
         // 본문
         e('main', { className: 'max-w-7xl mx-auto px-4 py-6 w-full flex-1' },
           mainTab === 'activity' && renderActivityTab(),
+          mainTab === 'inst' && renderInstTab(),
+          mainTab === 'record' && renderRecordTab(),
           mainTab === 'teacher_dash' && currentUser && currentUser.role === 'teacher' && renderTeacherDash()
         ),
 
