@@ -313,6 +313,87 @@
     ];
     const TOTAL_MAX = 100;
 
+    // ---------------------------------------------------------
+    // 채점 기준(사유)과 학생에게 보이는 자동 코멘트
+    // ---------------------------------------------------------
+    const PLAN_REASONS = [
+      { key: 'ok', label: '문제 없음', score: 20, note: '공연 기획(큐시트)을 문제없이 제출했어요.' },
+      { key: 'revised', label: '기획 수정 / 늦게 제출', score: 10, note: '공연 기획(큐시트)을 수정했거나 늦게 제출했어요.' },
+      { key: 'mismatch', label: '공연이 제출된 기획과 다름', score: 10, note: '실제 공연이 제출한 공연 기획(큐시트)과 달랐어요.' }
+    ];
+    const PERFORM_BASES = [
+      { score: 30, note: '공연 완성도가 매우 뛰어났어요.' },
+      { score: 20, note: '공연 완성도가 좋았어요.' },
+      { score: 10, note: '공연 완성도에 아쉬운 점이 있었어요.' }
+    ];
+    const PERFORM_DEDUCT_NOTE = '모둠원 간 소통 과정(모둠 화합)에 문제가 있어 10점 감점되었어요.';
+    const PERFORM_MIN = 10;
+    const PART_REASONS = [
+      { key: 'prep', label: '수업 시간 준비 미흡 (연습 안 함, 관련 없는 영상·게임·잠 등)' },
+      { key: 'comm', label: '모둠원 평가 등에서 문제 있음 (모둠원과 소통하며 준비하지 않음)' }
+    ];
+    const PART_NOTES = {
+      10: '공연 준비와 연습에 성실하게 참여했어요.',
+      0: '연습에 참여하지 않고 개인 행동(관련 없는 영상 시청, 게임, 잠 등)이 반복되었거나, 모둠원들과 소통하며 준비하지 않았어요.'
+    };
+    const REVIEW_NOTES = {
+      40: '개인 활동 내용과 다른 모둠 공연 평가를 모두 작성했어요.',
+      30: '개인 활동 내용 또는 다른 모둠 공연 평가 중 일부를 작성하지 않았어요.',
+      20: '다른 모둠 공연 평가를 작성하지 않았어요.',
+      0: '감상평을 제출하지 않았어요.'
+    };
+
+    function planScoreOf(reason) {
+      const r = PLAN_REASONS.filter(function(x) { return x.key === reason; })[0];
+      return r ? r.score : null;
+    }
+    // 공연 점수 = 완성도 점수 - 소통 감점 10점 (최저 10점)
+    function performScoreOf(base, deduct) {
+      const b = Number(base) || 0;
+      if (!b) return null;
+      return Math.max(PERFORM_MIN, b - (deduct ? 10 : 0));
+    }
+    // 모둠 채점 사유: 저장된 것이 있으면 그대로, 예전 점수만 있으면 점수에서 추정 (guessed = 선생님 확인 필요)
+    function groupDetailOf(gi) {
+      const d = (gi && gi.detail) || {};
+      const out = { planReason: d.planReason || '', performBase: d.performBase || '', performDeduct: !!d.performDeduct, guessed: false };
+      if (!out.planReason && gi && isNum(gi.plan_score)) { out.planReason = gi.plan_score >= 20 ? 'ok' : 'revised'; out.guessed = true; }
+      if (!out.performBase && gi && isNum(gi.perform_score)) { out.performBase = gi.perform_score; out.guessed = true; }
+      return out;
+    }
+    function planNote(reason) {
+      const r = PLAN_REASONS.filter(function(x) { return x.key === reason; })[0];
+      return r ? r.note : '';
+    }
+    function performNote(base, deduct) {
+      const b = PERFORM_BASES.filter(function(x) { return x.score === Number(base); })[0];
+      if (!b) return '';
+      return b.note + (deduct ? ' ' + PERFORM_DEDUCT_NOTE + (Number(base) - 10 < PERFORM_MIN ? ' (최저 ' + PERFORM_MIN + '점 유지)' : '') : '');
+    }
+    // 학생에게 보이는 항목별 코멘트 (점수가 없는 항목은 빈칸)
+    function computeNotes(sub, groupInfo) {
+      const gi = sub && sub.classNo && sub.groupNo ? (groupInfo || {})[groupKey(sub.classNo, sub.groupNo)] : null;
+      const ind = (sub && sub.grading && sub.grading.ind) || {};
+      const out = { plan: '', perform: '', participation: '', review: '' };
+      if (gi && isNum(gi.plan_score)) {
+        const gd = groupDetailOf(gi);
+        out.plan = planNote(gd.planReason);
+      }
+      if (gi && isNum(gi.perform_score)) {
+        const gd = groupDetailOf(gi);
+        out.perform = performNote(gd.performBase || gi.perform_score, gd.performDeduct);
+      }
+      if (isNum(ind.participation)) out.participation = PART_NOTES[ind.participation] || '';
+      if (isNum(ind.review)) out.review = REVIEW_NOTES[ind.review] || '';
+      return out;
+    }
+    function notesText(notes, scores) {
+      return SCORE_ITEMS.filter(function(it) { return notes && notes[it.key]; }).map(function(it) {
+        const v = scores ? scores[it.key] : null;
+        return '[' + it.label + (isNum(v) ? ' ' + v + '점' : '') + '] ' + notes[it.key];
+      }).join('\n');
+    }
+
     const groupKey = function(c, g) { return c + '-' + g; };
     const isNum = function(v) { return typeof v === 'number' && isFinite(v); };
     const tlen = function(v) { return String(v || '').trim().length; };
@@ -507,7 +588,7 @@
         ['1. 맡은 역할', 16], ['1. 역할 활동 내용', 40], ['2. 공연 형태', 18], ['2. 공연 내용과 준비 과정', 50], ['2. 어려웠던 점과 해결 과정', 40], ['2. 기억에 남는 에피소드', 40], ['2. 공연 완성도', 40], ['3. 모둠원 평가 (교사만)', 30],
         ['4. 다른 모둠 평가 수', 10],
         ['공연 기획하기(20)', 10], ['공연하기(30)', 10], ['공연 참여 과정(10)', 10], ['감상평 작성하기(40)', 10], ['합계(100)', 10],
-        ['채점 시각', 22], ['학생에게 보여 준 코멘트', 30], ['점수 확정', 26], ['세특 메모 (교사만)', 34]
+        ['채점 시각', 22], ['학생에게 보여 준 코멘트 (자동 + 덧붙인 말)', 60], ['점수 확정', 26], ['세특 메모 (교사만)', 34]
       ];
       const acts = { name: '활동 기록', widths: head.map(function(h) { return h[1]; }), rows: [head.map(function(h) { return H(h[0]); })] };
       list.forEach(function(sub) {
@@ -532,7 +613,7 @@
           T(roleLabels(act).join(', ')), T(roleText), T(perfTypeText(act)), T(perfText), T(act ? act.difficulty : ''), T(act ? act.episode : ''), T(act ? act.completion : ''), T(peerText(act)),
           N(act ? evalCount : ''),
           N(sc.plan), N(sc.perform), N(sc.participation), N(sc.review), N(sc.any ? sc.total : ''),
-          T(ind.gradedAt || ''), T(ind.comment || ''), T(conf ? '확정 (' + conf.at + ')' : '미확정'), T((sub.grading && sub.grading.teacherFeedback) || '')
+          T(ind.gradedAt || ''), T([notesText(conf && conf.notes ? conf.notes : computeNotes(sub, groupInfo), conf || sc), ind.comment ? '[선생님 말] ' + ind.comment : ''].filter(function(x) { return x; }).join('\n')), T(conf ? '확정 (' + conf.at + ')' : '미확정'), T((sub.grading && sub.grading.teacherFeedback) || '')
         ]);
       });
 
@@ -665,9 +746,13 @@
           e('p', { className: 'px-3 py-1.5 text-2xs font-black border-b ' + color }, name),
           e('div', { className: 'divide-y divide-slate-100 bg-white' },
             items.map(function(it) {
-              return e('div', { key: it.key, className: 'px-3 py-2 flex items-center justify-between text-xs' },
-                e('span', { className: 'font-bold text-slate-700' }, it.label),
-                cell(sc[it.key], it.max)
+              const note = props.notes && props.notes[it.key];
+              return e('div', { key: it.key, className: 'px-3 py-2 text-xs' },
+                e('div', { className: 'flex items-center justify-between' },
+                  e('span', { className: 'font-bold text-slate-700' }, it.label),
+                  cell(sc[it.key], it.max)
+                ),
+                note && e('p', { className: 'mt-1 text-2xs leading-relaxed text-slate-500' }, note)
               );
             })
           )
@@ -878,6 +963,8 @@
         } catch(err) { return {}; }
       });
       const groupInfoRef = useRef(groupInfo);
+      // 서버 모둠 정보 표에 채점 사유 칸(detail)이 아직 없는지 (안내용 SQL 실행 전)
+      const detailMissingRef = useRef(false);
       groupInfoRef.current = groupInfo;
       const mergeGroupRows = function(rows) {
         if (!rows || !rows.length) return;
@@ -887,7 +974,7 @@
           if (!r || r.class_no === undefined || r.group_no === undefined) return;
           const k = groupKey(r.class_no, r.group_no);
           const cur = Object.assign({}, up[k] || {});
-          ['title', 'video_url', 'members', 'plan_score', 'perform_score'].forEach(function(f) {
+          ['title', 'video_url', 'members', 'plan_score', 'perform_score', 'detail'].forEach(function(f) {
             if (r[f] !== undefined) cur[f] = r[f];
           });
           up[k] = cur;
@@ -951,7 +1038,14 @@
         if (!cloudReady() || !u) return;
         try {
           if (u.role === 'teacher') {
-            const res = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, title, video_url, members, plan_score, perform_score'));
+            let res = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, title, video_url, members, plan_score, perform_score, detail'));
+            if (res.error && !isNetworkFailure(res)) {
+              // 채점 사유 칸(detail)이 아직 없으면 예전 방식으로
+              detailMissingRef.current = true;
+              res = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, title, video_url, members, plan_score, perform_score'));
+            } else if (!res.error) {
+              detailMissingRef.current = false;
+            }
             if (!res.error && res.data) mergeGroupRows(res.data);
             else if (isNetworkFailure(res)) markOffline();
             return;
@@ -979,7 +1073,10 @@
       const fetchMyGroupScores = async function(c, g) {
         if (!cloudReady() || !c || !g) return;
         try {
-          const res = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, plan_score, perform_score').eq('class_no', Number(c)).eq('group_no', Number(g)).maybeSingle(), SERVER_CHECK_MS);
+          let res = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, plan_score, perform_score, detail').eq('class_no', Number(c)).eq('group_no', Number(g)).maybeSingle(), SERVER_CHECK_MS);
+          if (res.error && !isNetworkFailure(res)) {
+            res = await withTimeout(supabaseClient.from('group_info').select('class_no, group_no, plan_score, perform_score').eq('class_no', Number(c)).eq('group_no', Number(g)).maybeSingle(), SERVER_CHECK_MS);
+          }
           if (!res.error) {
             mergeGroupRows([res.data || { class_no: Number(c), group_no: Number(g), plan_score: null, perform_score: null }]);
           } else if (isNetworkFailure(res)) markOffline();
@@ -2012,10 +2109,19 @@
           title: cur.title || '', video_url: cur.video_url || '', members: cur.members || '',
           plan_score: isNum(cur.plan_score) ? cur.plan_score : null,
           perform_score: isNum(cur.perform_score) ? cur.perform_score : null,
+          detail: cur.detail || null,
           updated_at: new Date().toISOString()
         };
         Object.assign(row, patch);
-        const res = await withTimeout(supabaseClient.from('group_info').upsert(row, { onConflict: 'class_no,group_no' }), SERVER_CHECK_MS);
+        let res = await withTimeout(supabaseClient.from('group_info').upsert(row, { onConflict: 'class_no,group_no' }), SERVER_CHECK_MS);
+        if (res.error && !isNetworkFailure(res) && /detail/.test(String(res.error.message || ''))) {
+          // 서버에 채점 사유 칸이 아직 없음 → 점수만 저장하고 안내
+          detailMissingRef.current = true;
+          const noDetail = Object.assign({}, row);
+          delete noDetail.detail;
+          res = await withTimeout(supabaseClient.from('group_info').upsert(noDetail, { onConflict: 'class_no,group_no' }), SERVER_CHECK_MS);
+          if (!res.error) showToast('점수는 저장했지만 채점 사유는 저장하지 못했어요. 안내드린 SQL(채점 사유 칸 추가)을 실행해 주세요.', 8000);
+        }
         if (res.error) {
           if (isNetworkFailure(res)) markOffline();
           lastGroupErrorRef.current = res.error;
@@ -2056,9 +2162,15 @@
         const gi = groupInfo[groupKey(s.classNo, s.groupNo)] || {};
         const ind = (s.grading && s.grading.ind) || {};
         const v = function(x) { return isNum(x) ? String(x) : ''; };
+        const gd = groupDetailOf(gi);
+        const pr = ind.partReasons || {};
+        // 예전에 0점만 준 학생은 사유를 '수업 준비 미흡'으로 추정해 둠 (선생님 확인 필요)
+        const partGuess = isNum(ind.participation) && ind.participation === 0 && !pr.prep && !pr.comm;
         setGradingForm({
           plan: v(gi.plan_score), perform: v(gi.perform_score),
-          participation: v(ind.participation), review: v(ind.review),
+          planReason: gd.planReason, performBase: gd.performBase ? String(gd.performBase) : '', performDeduct: gd.performDeduct, groupGuessed: gd.guessed,
+          participation: v(ind.participation), partPrep: !!pr.prep || partGuess, partComm: !!pr.comm, partGuessed: partGuess,
+          review: v(ind.review),
           comment: ind.comment || '', teacherFeedback: (s.grading && s.grading.teacherFeedback) || ''
         });
         setGradingStudentId(s.studentId);
@@ -2078,13 +2190,15 @@
 
           // 1) 모둠 점수 (조원 모두에게 적용)
           const c = target.classNo, g = target.groupNo;
-          const plan = scoreVal(gradingForm.plan), perform = scoreVal(gradingForm.perform);
+          const plan = planScoreOf(gradingForm.planReason), perform = performScoreOf(gradingForm.performBase, gradingForm.performDeduct);
+          const detail = { planReason: gradingForm.planReason || '', performBase: Number(gradingForm.performBase) || null, performDeduct: !!gradingForm.performDeduct };
           if (c && g) {
             const gi = groupInfoRef.current[groupKey(c, g)] || {};
             const curPlan = isNum(gi.plan_score) ? gi.plan_score : null;
             const curPerform = isNum(gi.perform_score) ? gi.perform_score : null;
-            if (plan !== curPlan || perform !== curPerform) {
-              const row = await saveGroupRow(c, g, { plan_score: plan, perform_score: perform });
+            const detailChanged = JSON.stringify(gi.detail || null) !== JSON.stringify(detail);
+            if (plan !== curPlan || perform !== curPerform || detailChanged) {
+              const row = await saveGroupRow(c, g, { plan_score: plan, perform_score: perform, detail: detail });
               if (!row) { showToast('모둠 점수를 저장하지 못했습니다. ' + groupErrorText(), 9000); return; }
               const members = Object.keys(allSubmissions).filter(function(id) { const s = allSubmissions[id]; return s && Number(s.classNo) === Number(c) && Number(s.groupNo) === Number(g); }).length;
               notes.push(c + '반 ' + g + '조 모둠 점수 저장 (조원 ' + Math.max(members, 1) + '명에게 적용)');
@@ -2097,11 +2211,12 @@
           const prevGrading = target.grading || {};
           const act = target.reports && target.reports.act;
           const participation = scoreVal(gradingForm.participation), review = scoreVal(gradingForm.review);
+          const partReasons = { prep: !!gradingForm.partPrep, comm: !!gradingForm.partComm };
           const comment = (gradingForm.comment || '').trim();
           let ind = prevGrading.ind || null;
           if (participation !== null || review !== null || comment) {
             ind = {
-              participation: participation, review: review, comment: comment,
+              participation: participation, partReasons: partReasons, review: review, comment: comment,
               reportVersion: act ? act.updatedAt : null,
               gradedAt: nowStr
             };
@@ -2156,7 +2271,7 @@
             (st.kind === 'resubmitted' ? '⚠ 학생이 채점 뒤에 활동 기록을 다시 제출했어요.\n\n' : '') +
             '확정하면 학생에게 최종 점수로 보이고, 학생은 더 이상 활동 기록을 고칠 수 없습니다.';
           if (!window.confirm(msg)) return;
-          grading.confirmed = { plan: sc.plan, perform: sc.perform, participation: sc.participation, review: sc.review, total: sc.total, at: new Date().toLocaleString('ko-KR') };
+          grading.confirmed = { plan: sc.plan, perform: sc.perform, participation: sc.participation, review: sc.review, total: sc.total, notes: computeNotes(target, groupInfoRef.current), at: new Date().toLocaleString('ko-KR') };
         } else {
           if (!window.confirm(name + ' 학생의 점수 확정을 취소할까요?\n학생 화면의 "최종 점수" 표시가 사라지고, 마감 전이라면 학생이 다시 활동 기록을 고칠 수 있습니다.')) return;
           delete grading.confirmed;
@@ -2178,7 +2293,8 @@
         const gi = groupInfo[k] || {};
         return {
           title: gi.title || '', video_url: gi.video_url || '', members: gi.members || '',
-          plan: isNum(gi.plan_score) ? String(gi.plan_score) : '', perform: isNum(gi.perform_score) ? String(gi.perform_score) : ''
+          planReason: groupDetailOf(gi).planReason, performBase: groupDetailOf(gi).performBase ? String(groupDetailOf(gi).performBase) : '',
+          performDeduct: groupDetailOf(gi).performDeduct, groupGuessed: groupDetailOf(gi).guessed
         };
       };
       const setGroupDraft = function(c, g, patch) {
@@ -2197,9 +2313,10 @@
         setGroupBusy(k);
         try {
           const gi = groupInfoRef.current[k] || {};
-          const plan = scoreVal(d.plan), perform = scoreVal(d.perform);
+          const plan = planScoreOf(d.planReason), perform = performScoreOf(d.performBase, d.performDeduct);
+          const detail = { planReason: d.planReason || '', performBase: Number(d.performBase) || null, performDeduct: !!d.performDeduct };
           const scoreChanged = plan !== (isNum(gi.plan_score) ? gi.plan_score : null) || perform !== (isNum(gi.perform_score) ? gi.perform_score : null);
-          const row = await saveGroupRow(c, g, { title: (d.title || '').trim(), video_url: url, members: (d.members || '').trim(), plan_score: plan, perform_score: perform });
+          const row = await saveGroupRow(c, g, { title: (d.title || '').trim(), video_url: url, members: (d.members || '').trim(), plan_score: plan, perform_score: perform, detail: detail });
           if (!row) { showToast('저장하지 못했습니다. ' + groupErrorText(), 9000); return; }
           setGroupDrafts(function(prev) { const up = Object.assign({}, prev); delete up[k]; return up; });
           let rel = [];
@@ -2447,9 +2564,9 @@
             ),
             e('span', { className: 'text-2xs font-bold ' + (conf ? 'text-emerald-700' : 'text-violet-700') }, conf ? '확정: ' + conf.at : '선생님이 확정하기 전이라 바뀔 수 있어요')
           ),
-          e(ScoreTable, { scores: scores, final: !!conf }),
+          e(ScoreTable, { scores: scores, final: !!conf, notes: conf && conf.notes ? conf.notes : computeNotes(mySub, groupInfo) }),
           ind.comment && e('div', { className: 'p-3 rounded-xl bg-white border border-slate-200 text-xs leading-relaxed' },
-            e('p', { className: 'font-bold text-slate-700 mb-1' }, e('i', { className: 'fa-solid fa-comment-dots text-violet-500 mr-1' }), '선생님 코멘트'),
+            e('p', { className: 'font-bold text-slate-700 mb-1' }, e('i', { className: 'fa-solid fa-comment-dots text-violet-500 mr-1' }), '선생님이 덧붙인 말'),
             e('p', { className: 'whitespace-pre-wrap text-slate-700' }, ind.comment)
           )
         );
@@ -2806,6 +2923,44 @@
         );
       };
 
+      // 고르기 버튼 묶음 (선택된 것 하나)
+      const pickRow = function(options, value, onPick, color) {
+        return e('div', { className: 'flex flex-wrap gap-1.5' },
+          options.map(function(o) {
+            const on = String(value) === String(o.value);
+            return e('button', { key: String(o.value), type: 'button', onClick: function() { onPick(o.value); },
+              className: 'px-2.5 py-1.5 rounded-lg border text-2xs font-bold transition text-left ' + (on ? (color || 'bg-violet-600 border-violet-600') + ' text-white shadow' : 'bg-white border-slate-300 text-slate-700 hover:border-violet-400') },
+              o.label);
+          })
+        );
+      };
+      const checkRow = function(key, checked, label, onToggle) {
+        return e('label', { key: key, className: 'flex items-start gap-2 p-2 rounded-lg border cursor-pointer ' + (checked ? 'bg-rose-50 border-rose-300' : 'bg-white border-slate-200') },
+          e('input', { type: 'checkbox', checked: !!checked, onChange: onToggle, className: 'mt-0.5' }),
+          e('span', { className: 'text-2xs font-bold text-slate-700 leading-snug' }, label)
+        );
+      };
+      // 모둠 채점 (기획·공연) — 채점 창과 모둠 관리 카드에서 함께 사용. v: { planReason, performBase, performDeduct, groupGuessed }
+      const renderGroupScoreControls = function(v, onPatch) {
+        const plan = planScoreOf(v.planReason);
+        const perform = performScoreOf(v.performBase, v.performDeduct);
+        return e('div', { className: 'space-y-3' },
+          v.groupGuessed && e('p', { className: 'text-2xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2' },
+            '⚠ 예전에 준 점수로 사유를 추정해 골라 두었어요. 맞는지 확인하고 저장해 주세요. (기획 10점은 "기획 수정 / 늦게 제출"로 골라 두었어요)'),
+          e('div', { className: 'space-y-1.5' },
+            e('p', { className: 'font-bold text-slate-700' }, '공연 기획하기 (큐시트) ', e('span', { className: 'text-violet-700' }, plan === null ? '— 채점 전' : '→ ' + plan + '점')),
+            pickRow([{ value: '', label: '채점 전' }].concat(PLAN_REASONS.map(function(r) { return { value: r.key, label: r.label + ' (' + r.score + '점)' }; })),
+              v.planReason || '', function(x) { onPatch({ planReason: x }); })
+          ),
+          e('div', { className: 'space-y-1.5' },
+            e('p', { className: 'font-bold text-slate-700' }, '공연하기 ', e('span', { className: 'text-violet-700' }, perform === null ? '— 채점 전' : '→ ' + perform + '점')),
+            pickRow([{ value: '', label: '채점 전' }].concat(PERFORM_BASES.map(function(r) { return { value: String(r.score), label: '완성도 ' + r.score + '점' }; })),
+              v.performBase ? String(v.performBase) : '', function(x) { onPatch({ performBase: x }); }),
+            checkRow('deduct', v.performDeduct, '소통 과정(모둠 화합)에 문제가 있음 → 10점 감점 (최저 ' + PERFORM_MIN + '점)', function() { onPatch({ performDeduct: !v.performDeduct }); })
+          )
+        );
+      };
+
       const renderGroupsTab = function() {
         const c = groupClass;
         return e('div', { className: 'space-y-4' },
@@ -2863,9 +3018,8 @@
                 e('div', null, e('label', { className: 'block font-bold text-slate-600 mb-0.5' }, '공연 제목'), input('title', '예) 우리들의 여름 콘서트')),
                 e('div', null, e('label', { className: 'block font-bold text-slate-600 mb-0.5' }, '영상 링크 (유튜브 일부 공개 링크)'), input('video_url', 'https://youtu.be/...')),
                 e('div', null, e('label', { className: 'block font-bold text-slate-600 mb-0.5' }, '조원 이름 (학생이 자기 조를 찾을 때 보여요)'), input('members', '예) 김OO, 이OO, 박OO')),
-                e('div', { className: 'grid grid-cols-2 gap-2' },
-                  e('div', null, e('label', { className: 'block font-bold text-violet-700 mb-0.5' }, '공연 기획하기 (20)'), scoreSelect(d.plan, function(v) { setGroupDraft(c, g, { plan: v }); }, SCORE_ITEMS[0])),
-                  e('div', null, e('label', { className: 'block font-bold text-violet-700 mb-0.5' }, '공연하기 (30)'), scoreSelect(d.perform, function(v) { setGroupDraft(c, g, { perform: v }); }, SCORE_ITEMS[1]))
+                e('div', { className: 'p-2.5 rounded-xl bg-violet-50 border border-violet-200' },
+                  renderGroupScoreControls(d, function(patch) { setGroupDraft(c, g, Object.assign({ groupGuessed: false }, patch)); })
                 ),
                 e('p', { className: 'text-2xs text-slate-500' }, '사이트에 등록한 조원: ' + (members.length ? members.map(function(s) { return s.studentName; }).join(', ') : '없음')),
                 e('div', { className: 'flex gap-2' },
@@ -2970,10 +3124,30 @@
         const act = s.reports && s.reports.act;
         const st = getActStatus(s);
         const set = function(k, v) { const p = {}; p[k] = v; setGradingForm(Object.assign({}, gradingForm, p)); };
+        const setF = function(patch) { setGradingForm(Object.assign({}, gradingForm, patch)); };
         const preview = {
-          plan: scoreVal(gradingForm.plan), perform: scoreVal(gradingForm.perform),
+          plan: planScoreOf(gradingForm.planReason), perform: performScoreOf(gradingForm.performBase, gradingForm.performDeduct),
           participation: scoreVal(gradingForm.participation), review: scoreVal(gradingForm.review)
         };
+        // 학생에게 보일 자동 코멘트 미리보기
+        const previewNotes = {
+          plan: preview.plan === null ? '' : planNote(gradingForm.planReason),
+          perform: preview.perform === null ? '' : performNote(gradingForm.performBase, gradingForm.performDeduct),
+          participation: preview.participation === null ? '' : (PART_NOTES[preview.participation] || ''),
+          review: preview.review === null ? '' : (REVIEW_NOTES[preview.review] || '')
+        };
+        // 같은 조 친구가 모둠원 평가(3번)에 이 학생 이름을 적었는지
+        const peerReports = [];
+        if (hasGroup) {
+          const myName = String(s.studentName || '').trim();
+          members.forEach(function(x) {
+            if (x.studentId === s.studentId || !myName) return;
+            const xa = x.reports && x.reports.act;
+            if (!xa) return;
+            if (xa.peerChecks && Object.prototype.hasOwnProperty.call(xa.peerChecks, myName)) peerReports.push({ from: x.studentName, text: xa.peerChecks[myName] || '(이유 없음)' });
+            else if (tlen(xa.peerIssue) && String(xa.peerIssue).indexOf(myName) !== -1) peerReports.push({ from: x.studentName, text: xa.peerIssue });
+          });
+        }
         preview.total = (preview.plan || 0) + (preview.perform || 0) + (preview.participation || 0) + (preview.review || 0);
         const close = function() { if (!gradingBusy) setGradingStudentId(null); };
         return e('div', { className: 'fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-6 bg-slate-900/60 backdrop-blur-sm' },
@@ -3009,10 +3183,7 @@
                         )
                       ),
                       gi.video_url && e('div', { key: 'v' }, e(VideoBox, { url: gi.video_url })),
-                      e('div', { key: 'sel', className: 'grid grid-cols-2 gap-3' },
-                        e('div', null, e('label', { className: 'block font-bold text-slate-700 mb-1' }, '공연 기획하기 (20 / 10)'), scoreSelect(gradingForm.plan, function(v) { set('plan', v); }, SCORE_ITEMS[0])),
-                        e('div', null, e('label', { className: 'block font-bold text-slate-700 mb-1' }, '공연하기 (30 / 20 / 10)'), scoreSelect(gradingForm.perform, function(v) { set('perform', v); }, SCORE_ITEMS[1]))
-                      )
+                      e('div', { key: 'sel' }, renderGroupScoreControls(gradingForm, function(patch) { setF(Object.assign({ groupGuessed: false }, patch)); }))
                     ]
               ),
               // ② 학생이 쓴 내용
@@ -3024,13 +3195,48 @@
               e('div', { className: 'p-4 rounded-2xl border-2 border-sky-300 bg-sky-50 space-y-3' },
                 e('p', { className: 'text-sm font-black text-sky-900' }, e('i', { className: 'fa-solid fa-user-check mr-1.5' }), '개인 평가'),
                 !act || !act.isSubmitted ? e('p', { className: 'text-2xs text-amber-700 font-bold' }, '⚠ 학생이 아직 최종 제출하지 않았어요. 그래도 채점할 수 있습니다.') : null,
-                e('div', { className: 'grid grid-cols-2 gap-3' },
-                  e('div', null, e('label', { className: 'block font-bold text-slate-700 mb-1' }, '공연 참여 과정 (10 / 0)'), scoreSelect(gradingForm.participation, function(v) { set('participation', v); }, SCORE_ITEMS[2])),
-                  e('div', null, e('label', { className: 'block font-bold text-slate-700 mb-1' }, '감상평 작성하기 (40 / 30 / 20 / 0)'), scoreSelect(gradingForm.review, function(v) { set('review', v); }, SCORE_ITEMS[3]))
+                // 공연 참여 과정
+                e('div', { className: 'space-y-1.5' },
+                  e('p', { className: 'font-bold text-slate-700' }, '공연 참여 과정 ', e('span', { className: 'text-sky-700' }, preview.participation === null ? '— 채점 전' : '→ ' + preview.participation + '점')),
+                  gradingForm.partGuessed && e('p', { className: 'text-2xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2' }, '⚠ 예전에 0점을 준 학생이라 사유를 "수업 시간 준비 미흡"으로 골라 두었어요. 확인해 주세요.'),
+                  peerReports.length > 0 && e('div', { className: 'text-2xs bg-rose-50 border border-rose-200 rounded-lg p-2 space-y-0.5' },
+                    e('p', { className: 'font-black text-rose-800' }, '같은 조 친구가 모둠원 평가에 이 학생을 적었어요 (참고용, 학생에게 보이지 않음)'),
+                    peerReports.map(function(r, i) { return e('p', { key: i, className: 'text-rose-900' }, '· ' + r.from + ': ' + r.text); })
+                  ),
+                  pickRow([{ value: '', label: '채점 전' }, { value: '10', label: '문제 없음 (10점)' }, { value: '0', label: '문제 있음 (0점)' }],
+                    gradingForm.participation, function(x) { setF({ participation: x, partGuessed: false, partPrep: x === '0' ? gradingForm.partPrep : false, partComm: x === '0' ? gradingForm.partComm : false }); }, 'bg-sky-600 border-sky-600'),
+                  e('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-1.5' },
+                    PART_REASONS.map(function(r) {
+                      const key = r.key === 'prep' ? 'partPrep' : 'partComm';
+                      return checkRow(r.key, gradingForm[key], r.label, function() {
+                        const patch = { partGuessed: false }; patch[key] = !gradingForm[key];
+                        const anyOn = r.key === 'prep' ? (patch[key] || gradingForm.partComm) : (patch[key] || gradingForm.partPrep);
+                        if (anyOn) patch.participation = '0';
+                        setF(patch);
+                      });
+                    })
+                  ),
+                  e('p', { className: 'text-2xs text-slate-500' }, '사유를 하나라도 체크하면 0점이 됩니다.')
+                ),
+                // 감상평 작성하기
+                e('div', { className: 'space-y-1.5' },
+                  e('p', { className: 'font-bold text-slate-700' }, '감상평 작성하기 ', e('span', { className: 'text-sky-700' }, preview.review === null ? '— 채점 전' : '→ ' + preview.review + '점')),
+                  pickRow([{ value: '', label: '채점 전' }, { value: '40', label: '모두 작성 (40점)' }, { value: '30', label: '일부 미작성 (30점)' }, { value: '20', label: '다른 모둠 평가 전체 미작성 (20점)' }, { value: '0', label: '미제출 (0점)' }],
+                    gradingForm.review, function(x) { set('review', x); }, 'bg-sky-600 border-sky-600')
+                ),
+                // 자동 코멘트 미리보기
+                e('div', { className: 'p-3 rounded-xl bg-white border border-slate-200 space-y-1' },
+                  e('p', { className: 'font-black text-slate-800' }, e('i', { className: 'fa-solid fa-comment-dots text-indigo-500 mr-1' }), '학생에게 보이는 코멘트 (고른 사유로 자동 작성)'),
+                  SCORE_ITEMS.some(function(it) { return previewNotes[it.key]; })
+                    ? SCORE_ITEMS.filter(function(it) { return previewNotes[it.key]; }).map(function(it) {
+                        return e('p', { key: it.key, className: 'text-2xs leading-relaxed text-slate-700' }, e('b', null, it.label + ' ' + preview[it.key] + '점: '), previewNotes[it.key]);
+                      })
+                    : e('p', { className: 'text-2xs text-slate-400' }, '사유를 고르면 여기에 코멘트가 만들어져요.'),
+                  e('p', { className: 'text-2xs text-slate-400 pt-1' }, '※ 모둠 평가 코멘트는 같은 조 학생 모두에게 똑같이 보여요.')
                 ),
                 e('div', null,
-                  e('label', { className: 'block font-bold text-slate-700 mb-1' }, e('i', { className: 'fa-solid fa-comment-dots text-indigo-500 mr-1' }), '학생에게 보여 줄 코멘트'),
-                  e('textarea', { rows: 2, value: gradingForm.comment, onChange: function(ev) { set('comment', ev.target.value); }, placeholder: '점수의 이유나 칭찬·보완할 점을 적어 주세요. 학생 화면에 그대로 보입니다.', className: 'w-full p-2 border rounded-lg bg-white text-xs leading-relaxed' })
+                  e('label', { className: 'block font-bold text-slate-700 mb-1' }, '(선택) 선생님이 덧붙일 말 — 학생에게 보여요'),
+                  e('textarea', { rows: 2, value: gradingForm.comment, onChange: function(ev) { set('comment', ev.target.value); }, placeholder: '칭찬이나 응원 등 더 하고 싶은 말이 있으면 적어 주세요. 비워 두어도 됩니다.', className: 'w-full p-2 border rounded-lg bg-white text-xs leading-relaxed' })
                 ),
                 e('div', null,
                   e('label', { className: 'block font-bold text-slate-700 mb-1' }, e('i', { className: 'fa-solid fa-lock text-slate-500 mr-1' }), '세특 메모 (선생님만)'),
