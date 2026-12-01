@@ -2600,37 +2600,57 @@
         showToast(newName + ' 학생 정보가 수정되었습니다. ✏️' + releasedNote, releasedNote ? 7000 : 3000);
       };
 
-      // [교사] 학생 한 명 기록 영구 삭제
-      const deleteSingleStudent = async function() {
-        if (!editingStudentTargetId) return;
-        if (!cloudReady()) { showToast(SERVER_DOWN_MSG, 6000); return; }
-        const target = allSubmissions[editingStudentTargetId];
-        const sName = (target && target.studentName) || editingStudentTargetId;
+      // [교사] 학생 완전 삭제 (전학 등): 계정, 공연 활동 기록, 다른 모둠 평가, 채점, 악기 점수, 생활기록부 문장·요청 모두
+      const deleteStudentCompletely = async function(targetId, sName) {
+        if (!targetId) return false;
+        if (!cloudReady()) { showToast(SERVER_DOWN_MSG, 6000); return false; }
         const c = prompt(
-          '정말로 ' + sName + ' (' + editingStudentTargetId + ') 학생의 모든 데이터(계정, 활동 기록, 다른 모둠 평가, 채점 내역)를 삭제하시겠습니까?\n' +
+          '정말로 ' + sName + ' (' + targetId + ') 학생을 완전히 삭제할까요? (전학 등)\n\n' +
+          '계정, 공연 활동 기록과 다른 모둠 평가, 채점 내역, 악곡 해석·악기 표현·비평 점수, 생활기록부 문장과 요청이 모두 지워지고 되돌릴 수 없습니다.\n' +
           '삭제하려면 "삭제"라고 입력하세요.'
         );
-        if (c !== '삭제') { showToast('삭제가 취소되었습니다.'); return; }
-        const targetId = editingStudentTargetId;
+        if (c !== '삭제') { showToast('삭제가 취소되었습니다.'); return false; }
         let cloudFailed = false;
         try {
           // 기록을 먼저 지운 뒤 계정을 지움 (학생 기기에서 계정이 다시 옮겨지는 일을 막기 위한 순서)
           const r1 = await withTimeout(supabaseClient.from('submissions').delete().eq('student_id', String(targetId)));
           let r2 = { error: null };
           const tr = await teacherRpc('teacher_student_delete', { p_id: String(targetId) });
-          if (tr.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+          if (tr.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return false; }
           if (tr.noToken || tr.missing) r2 = await withTimeout(supabaseClient.from('students').delete().eq('student_id', String(targetId)));
           else if (tr.error || tr.net) r2 = { error: tr.error || { message: 'net' } };
+          // 악기 점수·생활기록부 문장도 지움 (서버 함수가 예전 버전이어도 지워지도록 한 번 더)
+          if (!tr.noToken && !tr.missing) {
+            const r3 = await teacherRpc('teacher_delete_inst', { p_id: String(targetId) });
+            const r4 = await teacherRpc('teacher_save_records', { p_rows: [{ student_id: String(targetId), body: '' }] });
+            if ((r3.error && !r3.missing) || (r4.error && !r4.missing)) r2 = { error: r3.error || r4.error };
+          }
           cloudFailed = !!(r1.error || r2.error);
         } catch(err) {
           console.error('Student Delete Cloud Error:', err);
           cloudFailed = true;
         }
-        if (cloudFailed) { showToast('서버에서 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return; }
+        if (cloudFailed) { showToast('서버에서 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return false; }
         purgeLocalStudent(targetId);
-        setEditingStudentModal(false);
-        setEditingStudentTargetId(null);
-        showToast(sName + ' 학생의 계정과 기록이 모두 삭제되었습니다. 🗑️');
+        setInstRows(function(prev) { return prev.filter(function(r) { return r.student_id !== targetId; }); });
+        setInstDrafts(function(prev) { if (!prev[targetId]) return prev; const up = Object.assign({}, prev); delete up[targetId]; return up; });
+        setRecNotes(function(prev) { if (!prev[targetId]) return prev; const up = Object.assign({}, prev); delete up[targetId]; return up; });
+        setRecDrafts(function(prev) { if (prev[targetId] === undefined) return prev; const up = Object.assign({}, prev); delete up[targetId]; return up; });
+        setRecRequests(function(prev) { return prev.filter(function(q) { return q.student_id !== targetId; }); });
+        showToast(sName + ' 학생의 모든 기록이 삭제되었습니다. 🗑️');
+        return true;
+      };
+
+      // [교사] 편집 창에서 삭제
+      const deleteSingleStudent = async function() {
+        if (!editingStudentTargetId) return;
+        const target = allSubmissions[editingStudentTargetId];
+        const sName = (target && target.studentName) || editingStudentTargetId;
+        const done = await deleteStudentCompletely(editingStudentTargetId, sName);
+        if (done) {
+          setEditingStudentModal(false);
+          setEditingStudentTargetId(null);
+        }
       };
 
       // =========================================================
@@ -3896,6 +3916,7 @@
                     e('td', { className: 'px-2 text-center font-black text-indigo-700' }, instFinal(r)),
                     e('td', { className: 'px-2' }, e('input', { value: r.comment || '', placeholder: '비워 두어도 돼요', onChange: function(ev) { set({ comment: ev.target.value }); }, className: 'w-44 p-1 border border-slate-300 rounded text-xs' })),
                     e('td', { className: 'px-2 text-center' },
+                      e('button', { onClick: function() { deleteStudentCompletely(id, r.name || id); }, title: '전학 등으로 이 학생의 모든 기록 삭제', className: 'mr-1.5 px-1.5 py-1 rounded text-rose-500 hover:bg-rose-50' }, e('i', { className: 'fa-solid fa-trash-can' }), e('span', { className: 'sr-only' }, '삭제')),
                       r.published
                         ? (dirty
                             ? e('button', { onClick: function() { saveInstRows([r], true, r.name + ' 학생 점수를 저장했습니다. (공개 유지)'); }, className: 'px-2 py-1 rounded bg-amber-500 text-white text-2xs font-bold' }, '저장 (공개 유지)')
@@ -4073,7 +4094,8 @@
                   e('b', { className: 'font-mono' }, id), e('b', null, names[id] || ''),
                   pendingBy[id] && e('span', { className: 'text-2xs font-black px-2 py-0.5 rounded-full bg-rose-500 text-white' }, '요청 ' + pendingBy[id]),
                   dirty && e('span', { className: 'text-2xs font-bold text-amber-700' }, '저장 안 됨'),
-                  e('span', { className: 'ml-auto text-2xs text-slate-400' }, val.length + '자 · ' + byteLen(val) + '바이트')
+                  e('span', { className: 'ml-auto text-2xs text-slate-400' }, val.length + '자 · ' + byteLen(val) + '바이트'),
+                  e('button', { onClick: function() { deleteStudentCompletely(id, names[id] || id); }, title: '전학 등으로 이 학생의 모든 기록 삭제', className: 'px-1.5 py-0.5 rounded text-rose-500 hover:bg-rose-50 text-2xs font-bold' }, e('i', { className: 'fa-solid fa-trash-can mr-0.5' }), '학생 삭제')
                 ),
                 (function() {
                   const ir = instRows.filter(function(r) { return r.student_id === id; })[0];
@@ -4316,7 +4338,7 @@
                 e('div', { className: 'w-7 h-7 rounded-lg bg-rose-600 text-white flex items-center justify-center text-xs' }, e('i', { className: 'fa-solid fa-user-gear' })),
                 e('div', null,
                   e('h3', { className: 'text-sm font-black text-slate-900' }, '학생 개별 정보 편집 및 삭제'),
-                  e('p', { className: 'text-2xs text-slate-500' }, '학번·성명·반·조를 고치거나, 이 학생의 모든 기록을 삭제합니다.')
+                  e('p', { className: 'text-2xs text-slate-500' }, '학번·성명·반·조를 고치거나, 전학 등으로 이 학생의 모든 기록(악기 점수·생활기록부 포함)을 삭제합니다.')
                 )
               ),
               e('button', { onClick: function() { setEditingStudentModal(false); setEditingStudentTargetId(null); }, className: 'text-slate-400 hover:text-slate-600' }, e('i', { className: 'fa-solid fa-xmark text-lg' }))
@@ -4345,7 +4367,7 @@
               e('p', { className: 'text-2xs text-slate-500' }, '※ 조를 바꾸면 모둠 점수도 새 조의 점수로 바뀝니다. 비밀번호는 그대로 유지됩니다.'),
               e('div', { className: 'pt-2 flex items-center justify-between gap-2' },
                 e('button', { type: 'button', onClick: deleteSingleStudent, className: 'px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold border border-rose-200 transition flex items-center gap-1.5' },
-                  e('i', { className: 'fa-solid fa-trash-can' }), e('span', null, '이 학생 기록 삭제')),
+                  e('i', { className: 'fa-solid fa-trash-can' }), e('span', null, '학생 완전 삭제 (전학 등)')),
                 e('div', { className: 'flex items-center gap-1.5' },
                   e('button', { type: 'button', onClick: function() { setEditingStudentModal(false); setEditingStudentTargetId(null); }, className: 'px-3 py-2 rounded-xl border text-slate-600 hover:bg-slate-50 font-bold' }, '취소'),
                   e('button', { type: 'submit', className: 'px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold shadow' }, '정보 수정 저장')
