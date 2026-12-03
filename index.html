@@ -397,7 +397,7 @@
     // 모둠 채점 사유: 저장된 것이 있으면 그대로, 예전 점수만 있으면 점수에서 추정 (guessed = 선생님 확인 필요)
     function groupDetailOf(gi) {
       const d = (gi && gi.detail) || {};
-      const out = { planReason: d.planReason || '', performBase: d.performBase || '', performDeduct: !!d.performDeduct, groupComment: d.groupComment || '', guessed: false };
+      const out = { planReason: d.planReason || '', performBase: d.performBase || '', performDeduct: !!d.performDeduct, guessed: false };
       if (!out.planReason && gi && isNum(gi.plan_score)) { out.planReason = gi.plan_score >= 20 ? 'ok' : 'revised'; out.guessed = true; }
       if (!out.performBase && gi && isNum(gi.perform_score)) { out.performBase = gi.perform_score; out.guessed = true; }
       return out;
@@ -545,6 +545,15 @@
       return { kind: 'submitted', label: '제출 완료' };
     }
 
+    // 학생에게 보여 주는 상태: 채점 중인지는 알리지 않고, 확정되면 '점수 확정'
+    function studentStatus(sub) {
+      if (getConfirmed(sub)) return { kind: 'graded', label: '점수 확정' };
+      const act = sub && sub.reports && sub.reports.act;
+      if (!act) return { kind: 'none', label: '작성 전' };
+      if (!act.isSubmitted) return { kind: 'draft', label: '작성 중' };
+      return { kind: 'submitted', label: '제출 완료' };
+    }
+
     // 지금 점수 (모둠 점수는 모둠 정보에서, 개인 점수는 채점 기록에서). 채점 안 된 항목은 null
     function computeScores(sub, groupInfo) {
       const gi = sub && sub.classNo && sub.groupNo ? (groupInfo || {})[groupKey(sub.classNo, sub.groupNo)] : null;
@@ -657,7 +666,6 @@
           N(sc.plan), N(sc.perform), N(sc.participation), N(sc.review), N(sc.any ? sc.total : ''),
           T(ind.gradedAt || ''), T([
             notesText(conf && conf.notes ? conf.notes : computeNotes(sub, groupInfo), conf || sc),
-            (function() { const g0 = (groupInfo || {})[groupKey(sub.classNo, sub.groupNo)]; const gc = g0 && g0.detail && g0.detail.groupComment; return gc ? '[모둠 코멘트] ' + gc : ''; })(),
             ind.comment ? '[선생님 말] ' + ind.comment : ''
           ].filter(function(x) { return x; }).join('\n')), T(conf ? '확정 (' + conf.at + ')' : '미확정'), T((sub.grading && sub.grading.teacherFeedback) || '')
         ]);
@@ -690,7 +698,7 @@
 
       // 4) 모둠별 요약 (평균 별점은 최종 제출한 평가만)
       const groups = { name: '모둠별 요약', widths: [5, 5, 24, 30, 26, 30, 10, 10, 12, 10, 40], rows: [[
-        H('반'), H('조'), H('공연 제목'), H('영상 링크'), H('조원 (선생님 입력)'), H('사이트에 등록한 조원'), H('받은 평가 수'), H('평균 별점'), H('공연 기획하기(20)'), H('공연하기(30)'), H('모둠 코멘트')
+        H('반'), H('조'), H('공연 제목'), H('영상 링크'), H('조원 (선생님 입력)'), H('사이트에 등록한 조원'), H('받은 평가 수'), H('평균 별점'), H('공연 기획하기(20)'), H('공연하기(30)'), H('모둠 메모 (교사용)')
       ]] };
       CLASSES.forEach(function(c) {
         GROUPS.forEach(function(g) {
@@ -703,7 +711,7 @@
             { v: members.map(function(s) { return s.studentName + '(' + s.studentId + ')'; }).join(', '), s: 2 },
             { v: stats.count, s: 4 }, { v: stats.avg === null ? '' : Math.round(stats.avg * 100) / 100, s: 4 },
             { v: blank(gi.plan_score), s: 4 }, { v: blank(gi.perform_score), s: 4 },
-            { v: (gi.detail && gi.detail.groupComment) || '', s: 2 }
+            { v: gi.note || (gi.detail && gi.detail.groupComment) || '', s: 2 }
           ]);
         });
       });
@@ -1012,6 +1020,28 @@
       const groupInfoRef = useRef(groupInfo);
       // 서버 모둠 정보 표에 채점 사유 칸(detail)이 아직 없는지 (안내용 SQL 실행 전)
       const detailMissingRef = useRef(false);
+      // 모둠 메모 (선생님만 보는 참고용): 키 '반-조' → 글. 학생이 읽을 수 없는 서버 표에 따로 저장
+      const [groupNotes, setGroupNotes] = useState({});
+      const groupNotesRef = useRef({});
+      groupNotesRef.current = groupNotes;
+      const groupNoteOf = function(c, g) {
+        const k = groupKey(c, g);
+        if (groupNotesRef.current[k] !== undefined) return groupNotesRef.current[k];
+        const gi = groupInfoRef.current[k];
+        return String((gi && gi.detail && gi.detail.groupComment) || '').trim(); // 예전에 저장한 메모
+      };
+      // 메모를 따로 저장해야 하는지: 잠긴 표에 저장된 글과 다르면 저장
+      //   (예전 방식으로 모둠 정보 표에만 남아 있던 메모도 옮겨 저장 → 모둠 정보 표에서는 지워짐)
+      const needNoteSave = function(c, g, text) {
+        const saved = groupNotesRef.current[groupKey(c, g)];
+        if (saved === undefined) return text !== '';
+        return text !== saved;
+      };
+      // 모둠 채점 사유에서 메모를 뺀 부분 (비교용)
+      const detailCore = function(d) {
+        if (!d) return null;
+        return { planReason: d.planReason || '', performBase: d.performBase || null, performDeduct: !!d.performDeduct };
+      };
       groupInfoRef.current = groupInfo;
       const mergeGroupRows = function(rows) {
         if (!rows || !rows.length) return;
@@ -1117,6 +1147,7 @@
             }
             if (!res.error && res.data) mergeGroupRows(res.data);
             else if (isNetworkFailure(res)) markOffline();
+            loadGroupNotes();
             return;
           }
           const c = Number(classNo) || null;
@@ -1181,7 +1212,6 @@
             if (u.role === 'student') {
               const mine = res.data[0] && res.data[0].data;
               await fetchGroupInfo(u, mine && mine.classNo);
-              if (mine && mine.classNo && mine.groupNo) await fetchMyGroupScores(mine.classNo, mine.groupNo);
               setStudentCloudLoaded(function(n) { return n + 1; });
             }
           } else if (isNetworkFailure(res)) {
@@ -1259,7 +1289,6 @@
             return up;
           });
           if (placeChanged && sc) await fetchGroupInfo(u, sc);
-          if (res.data.classNo && res.data.groupNo) await fetchMyGroupScores(res.data.classNo, res.data.groupNo);
           return g;
         } catch (err) {
           if (isNetworkFailure(err)) markOffline();
@@ -1387,14 +1416,15 @@
         };
       }, [liveKey, serverStatus]);
 
-      // 학생 화면: 채점 결과가 새로 들어오면 알림
+      // 학생 화면: 선생님이 점수를 확정하면 알림 (채점 중인 점수는 학생에게 보이지 않음)
       const lastGradedRef = useRef(null);
       useEffect(function() {
         if (!currentUser || currentUser.role !== 'student') { lastGradedRef.current = null; return; }
         const mine = allSubmissions[currentUser.id];
-        const stamp = (mine && mine.grading && mine.grading.gradedAt) || '';
+        const c0 = getConfirmed(mine);
+        const stamp = c0 ? String(c0.at || 'confirmed') : '';
         if (lastGradedRef.current !== null && stamp && stamp !== lastGradedRef.current) {
-          showToast('선생님이 채점했습니다. 화면 위쪽 점수표에서 확인하세요. 📝', 5000);
+          showToast('선생님이 점수를 확정했어요. 화면 위쪽 점수표에서 확인하세요. 📝', 5000);
         }
         lastGradedRef.current = stamp;
       }, [allSubmissions, currentUser]);
@@ -2171,7 +2201,6 @@
             removePendingSync(id);
             putLocalSub(id, fullData);
             if (Number(saved.classNo || 0) !== Number(fullData.classNo)) await fetchGroupInfo(currentUser, fullData.classNo);
-            fetchMyGroupScores(fullData.classNo, fullData.groupNo);
             showToast(isSubmit ? '최종 제출되었습니다! 선생님 화면에 바로 보입니다. 🎉' : '임시 저장되었습니다. (클라우드 저장 완료) 💾', 4000);
           } else {
             showToast(offlineMsg, 5000);
@@ -2179,6 +2208,28 @@
         } finally {
           setSaveBusy(false);
         }
+      };
+
+      // [교사] 모둠 메모 불러오기·저장 (추가 SQL 실행 후 사용 가능)
+      const loadGroupNotes = async function() {
+        const r = await teacherRpc('teacher_list_group_notes', {});
+        if (r.data && r.data.status === 'ok') {
+          const m = {};
+          (r.data.notes || []).forEach(function(x) { m[groupKey(x.class_no, x.group_no)] = x.body || ''; });
+          groupNotesRef.current = m;
+          setGroupNotes(m);
+        }
+      };
+      const saveGroupNote = async function(c, g, text) {
+        const r = await teacherRpc('teacher_save_group_note', { p_class: Number(c), p_group: Number(g), p_body: text });
+        if (r.noToken || r.denied) { showToast('모둠 메모를 저장하려면 로그아웃한 뒤 다시 로그인해 주세요.', 6000); return false; }
+        if (r.missing) { showToast('모둠 메모를 저장하려면 먼저 공연평가_모둠메모_SQL.sql을 실행해 주세요.', 7000); return false; }
+        if (r.net || r.error || r.data !== 'ok') { showToast('모둠 메모를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return false; }
+        const up = Object.assign({}, groupNotesRef.current);
+        up[groupKey(c, g)] = text;
+        groupNotesRef.current = up;
+        setGroupNotes(up);
+        return true;
       };
 
       // [학생] 반·조 확정하기 (한 번 확정하면 학생은 바꿀 수 없음. 활동 기록은 건드리지 않음)
@@ -2219,7 +2270,6 @@
           const ok = await syncStudentToCloud(id, updated);
           if (!ok) addPendingSync(id);
           await fetchGroupInfo(currentUser, c);
-          fetchMyGroupScores(c, g);
           showToast(c + '반 ' + g + '조로 확정했어요! 이제 아래 내용을 작성해 주세요. ✍️', 4500);
         } finally {
           setPlaceBusy(false);
@@ -2351,7 +2401,7 @@
         const partGuess = isNum(ind.participation) && ind.participation === 0 && !pr.prep && !pr.comm;
         setGradingForm({
           plan: v(gi.plan_score), perform: v(gi.perform_score),
-          planReason: gd.planReason, performBase: gd.performBase ? String(gd.performBase) : '', performDeduct: gd.performDeduct, groupGuessed: gd.guessed, groupComment: gd.groupComment,
+          planReason: gd.planReason, performBase: gd.performBase ? String(gd.performBase) : '', performDeduct: gd.performDeduct, groupGuessed: gd.guessed, groupComment: groupNoteOf(s.classNo, s.groupNo),
           participation: v(ind.participation), partPrep: !!pr.prep || partGuess, partComm: !!pr.comm, partGuessed: partGuess,
           review: v(ind.review),
           comment: ind.comment || '', teacherFeedback: (s.grading && s.grading.teacherFeedback) || ''
@@ -2374,12 +2424,19 @@
           // 1) 모둠 점수 (조원 모두에게 적용)
           const c = target.classNo, g = target.groupNo;
           const plan = planScoreOf(gradingForm.planReason), perform = performScoreOf(gradingForm.performBase, gradingForm.performDeduct);
-          const detail = { planReason: gradingForm.planReason || '', performBase: Number(gradingForm.performBase) || null, performDeduct: !!gradingForm.performDeduct, groupComment: String(gradingForm.groupComment || '').trim() };
+          const detail = { planReason: gradingForm.planReason || '', performBase: Number(gradingForm.performBase) || null, performDeduct: !!gradingForm.performDeduct };
           if (c && g) {
             const gi = groupInfoRef.current[groupKey(c, g)] || {};
             const curPlan = isNum(gi.plan_score) ? gi.plan_score : null;
             const curPerform = isNum(gi.perform_score) ? gi.perform_score : null;
-            const detailChanged = JSON.stringify(gi.detail || null) !== JSON.stringify(detail);
+            const detailChanged = JSON.stringify(detailCore(gi.detail)) !== JSON.stringify(detail);
+            // 모둠 메모 (선생님만 보는 참고용) — 바뀌었을 때만 따로 저장
+            const noteText = String(gradingForm.groupComment || '').trim();
+            if (needNoteSave(c, g, noteText)) {
+              const nr = await saveGroupNote(c, g, noteText);
+              if (!nr) return;
+              notes.push('모둠 메모 저장');
+            }
             if (plan !== curPlan || perform !== curPerform || detailChanged) {
               const row = await saveGroupRow(c, g, { plan_score: plan, perform_score: perform, detail: detail });
               if (!row) { showToast('모둠 점수를 저장하지 못했습니다. ' + groupErrorText(), 9000); return; }
@@ -2477,7 +2534,7 @@
         return {
           title: gi.title || '', video_url: gi.video_url || '', members: gi.members || '',
           planReason: groupDetailOf(gi).planReason, performBase: groupDetailOf(gi).performBase ? String(groupDetailOf(gi).performBase) : '',
-          performDeduct: groupDetailOf(gi).performDeduct, groupGuessed: groupDetailOf(gi).guessed, groupComment: groupDetailOf(gi).groupComment
+          performDeduct: groupDetailOf(gi).performDeduct, groupGuessed: groupDetailOf(gi).guessed, groupComment: groupNoteOf(c, g)
         };
       };
       const setGroupDraft = function(c, g, patch) {
@@ -2497,7 +2554,12 @@
         try {
           const gi = groupInfoRef.current[k] || {};
           const plan = planScoreOf(d.planReason), perform = performScoreOf(d.performBase, d.performDeduct);
-          const detail = { planReason: d.planReason || '', performBase: Number(d.performBase) || null, performDeduct: !!d.performDeduct, groupComment: String(d.groupComment || '').trim() };
+          const detail = { planReason: d.planReason || '', performBase: Number(d.performBase) || null, performDeduct: !!d.performDeduct };
+          const noteText = String(d.groupComment || '').trim();
+          if (needNoteSave(c, g, noteText)) {
+            const nr = await saveGroupNote(c, g, noteText);
+            if (!nr) return;
+          }
           const scoreChanged = plan !== (isNum(gi.plan_score) ? gi.plan_score : null) || perform !== (isNum(gi.perform_score) ? gi.perform_score : null);
           const row = await saveGroupRow(c, g, { title: (d.title || '').trim(), video_url: url, members: (d.members || '').trim(), plan_score: plan, perform_score: perform, detail: detail });
           if (!row) { showToast('저장하지 못했습니다. ' + groupErrorText(), 9000); return; }
@@ -3003,7 +3065,10 @@
           if (isNetworkFailure(err)) markOffline();
         }
         try {
-          const bytes = buildXlsxBytes(buildGradeWorkbook(source || allSubmissions, groups));
+          const withNotes = {};
+          Object.keys(groups || {}).forEach(function(k) { withNotes[k] = Object.assign({}, groups[k], { note: groupNotesRef.current[k] }); });
+          Object.keys(groupNotesRef.current).forEach(function(k) { if (!withNotes[k]) withNotes[k] = { note: groupNotesRef.current[k] }; });
+          const bytes = buildXlsxBytes(buildGradeWorkbook(source || allSubmissions, withNotes));
           const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
@@ -3095,11 +3160,10 @@
         if (!myId) return null;
         const live = computeScores(mySub, groupInfo);
         const conf = myConfirmed;
-        if (!conf && !live.any) return null;
+        // 선생님이 [확정하기]를 누르기 전에는 점수를 보여 주지 않음
+        if (!conf) return null;
         const scores = conf ? { plan: conf.plan, perform: conf.perform, participation: conf.participation, review: conf.review, total: conf.total } : live;
         const ind = (mySub && mySub.grading && mySub.grading.ind) || {};
-        const myGi = mySub && mySub.classNo && mySub.groupNo ? groupInfo[groupKey(mySub.classNo, mySub.groupNo)] : null;
-        const myGroupComment = myGi && myGi.detail && String(myGi.detail.groupComment || '').trim();
         return e('div', { className: 'rounded-2xl border-2 ' + (conf ? 'border-emerald-300 bg-emerald-50' : 'border-violet-200 bg-violet-50') + ' p-4 sm:p-5 space-y-3' },
           e('div', { className: 'flex items-center justify-between gap-2 flex-wrap' },
             e('div', { className: 'flex items-center gap-2' },
@@ -3109,10 +3173,6 @@
             e('span', { className: 'text-2xs font-bold ' + (conf ? 'text-emerald-700' : 'text-violet-700') }, conf ? '확정: ' + conf.at : '선생님이 확정하기 전이라 바뀔 수 있어요')
           ),
           e(ScoreTable, { scores: scores, final: !!conf, notes: conf && conf.notes ? conf.notes : computeNotes(mySub, groupInfo) }),
-          myGroupComment && e('div', { className: 'p-3 rounded-xl bg-white border border-violet-200 text-xs leading-relaxed' },
-            e('p', { className: 'font-bold text-violet-800 mb-1' }, e('i', { className: 'fa-solid fa-people-group text-violet-500 mr-1' }), '우리 모둠에게 선생님이 남긴 말'),
-            e('p', { className: 'whitespace-pre-wrap text-slate-700' }, myGroupComment)
-          ),
           ind.comment && e('div', { className: 'p-3 rounded-xl bg-white border border-slate-200 text-xs leading-relaxed' },
             e('p', { className: 'font-bold text-slate-700 mb-1' }, e('i', { className: 'fa-solid fa-comment-dots text-violet-500 mr-1' }), '선생님이 덧붙인 말'),
             e('p', { className: 'whitespace-pre-wrap text-slate-700' }, ind.comment)
@@ -3331,7 +3391,7 @@
 
       // 학생: 마감·확정 뒤 읽기 전용 화면
       const renderStudentLocked = function() {
-        const st = getActStatus(mySub);
+        const st = studentStatus(mySub);
         return e('div', { className: 'space-y-4' },
           e('div', { className: 'p-4 rounded-2xl bg-white border border-slate-200 flex items-center gap-3 flex-wrap' },
             e('i', { className: 'fa-solid fa-lock text-rose-500' }),
@@ -3373,7 +3433,7 @@
           renderStudentScore(),
           studentLocked ? renderStudentLocked() : e('div', { className: 'space-y-2' },
             e('div', { className: 'flex items-center gap-2 flex-wrap text-xs' },
-              e(StatusBadge, { status: getActStatus(mySub) }),
+              e(StatusBadge, { status: studentStatus(mySub) }),
               myAct && e('span', { className: 'text-2xs text-slate-500' }, '마지막 저장: ' + myAct.updatedAt)
             ),
             renderStudentForm(false)
@@ -3507,9 +3567,9 @@
             checkRow('deduct', v.performDeduct, '소통 과정(모둠 화합)에 문제가 있음 → 10점 감점 (최저 ' + PERFORM_MIN + '점)', function() { onPatch({ performDeduct: !v.performDeduct }); })
           ),
           e('div', { className: 'space-y-1' },
-            e('p', { className: 'font-bold text-slate-700' }, '모둠 코멘트 ', e('span', { className: 'text-2xs font-bold text-violet-700' }, '— 이 조 학생 모두가 함께 봐요')),
+            e('p', { className: 'font-bold text-slate-700' }, '모둠 메모 ', e('span', { className: 'text-2xs font-bold text-rose-600' }, e('i', { className: 'fa-solid fa-lock mr-0.5' }), '선생님만 봐요 (나중에 참고용)')),
             e('textarea', { rows: 2, value: v.groupComment || '', onChange: function(ev) { onPatch({ groupComment: ev.target.value }); },
-              placeholder: '모둠 전체에게 해 주고 싶은 말 (칭찬, 공연에서 좋았던 점, 보완할 점 등). 비워 두어도 됩니다.',
+              placeholder: '이 모둠에 대해 기억해 둘 내용 (수업 태도, 갈등 상황, 채점 근거 등). 학생에게는 보이지 않아요.',
               className: 'w-full p-2 border border-slate-300 rounded-lg bg-white text-xs leading-relaxed' })
           )
         );
@@ -4130,8 +4190,8 @@
           ),
           e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-2' },
             e('p', { className: 'text-sm font-black text-slate-900' }, '내 음악 수행평가 점수'),
-            totalSummary(mySub ? perfTotalOf(mySub, groupInfo) : null, instMine && instMine.status === 'ok' ? instFinal(instMine.row || {}) : null, false),
-            e('p', { className: 'text-2xs text-slate-400' }, '합계 160점 이상 A · 120~159점 B · 119점 이하 C. 선생님이 점수를 확정하기 전에는 (확정 전)·(예상)으로 보여요.')
+            totalSummary(getConfirmed(mySub) ? { value: getConfirmed(mySub).total, final: true } : null, instMine && instMine.status === 'ok' ? instFinal(instMine.row || {}) : null, false),
+            e('p', { className: 'text-2xs text-slate-400' }, '합계 160점 이상 A · 120~159점 B · 119점 이하 C. 점수는 선생님이 확정·공개한 뒤에 보여요.')
           ),
           e('div', { className: 'rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm space-y-2' },
             e('div', { className: 'flex items-center justify-between' },
