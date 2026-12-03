@@ -384,6 +384,50 @@
       try { return new TextEncoder().encode(String(text || '')).length; } catch (err) { return String(text || '').length; }
     }
 
+    // ---------------------------------------------------------
+    // 모둠 한눈에 채점: 공연하기 완성도 세부 기준 (선생님만 봄)
+    //   ①+②+③ 합계로 같은 반 안에서 순위 → 1·2등 30, 3·4등 20, 5등 10
+    // ---------------------------------------------------------
+    const GROUP_CRITERIA = [
+      { key: 'c1', label: '① 함께 준비', max: 40, options: [40, 30, 20, 10], desc: '수업 시간에 모둠원 모두가 함께 준비했는가 · 제출 영상이 학교 안에서 준비·촬영되었는가' },
+      { key: 'c2', label: '② 공연 형태', max: 30, options: [30, 20, 10], desc: '올바른 공연 형태인가 · 의도적인 시간 늘리기가 없는가' },
+      { key: 'c3', label: '③ 음악 실력', max: 30, options: [30, 20, 10], desc: '같은 반 다른 모둠과 비교한 음악 실력' }
+    ];
+    const DEFAULT_CHECKLIST = {
+      c1: [
+        '수업 시간에 모둠원 모두가 함께 연습하고 준비함.',
+        '공연 영상을 학교 안에서 수업 시간에 준비·촬영함.',
+        '일부 모둠원이 연습이나 촬영에 참여하지 않음.',
+        '수업 시간에 게임, 잠, 잡담 등 개인 행동이 자주 보임.',
+        '학교 안에서 해결할 수 있었는데도 준비·촬영 없이 따로 모여 진행함.',
+        '문제가 생겼을 때 서로 돕기보다 방치하거나 남을 탓함.'
+      ],
+      c2: [
+        '올바른 공연 형태로 완성도 있게 구성함.',
+        '공연 순서와 구성이 자연스럽게 이어짐.',
+        '공연 형태가 완성되지 않은 채 제출됨.',
+        '의도적으로 공연 시간을 늘린 부분이 있음.'
+      ],
+      c3: [
+        '음정·박자가 안정적이고 표현이 풍부함.',
+        '모둠원 간 호흡(합)이 잘 맞음.',
+        '연습량이 드러나는 완성도 높은 연주(노래·춤)임.',
+        '음정·박자가 자주 흔들림.',
+        '준비가 부족해 연주(노래·춤)가 끊기거나 멈춤.'
+      ]
+    };
+    function rankBase(rank) { return rank <= 2 ? 30 : rank <= 4 ? 20 : 10; }
+    // 반 안 순위: totals = { 조: 합계 } (세 기준을 다 채점한 조만). 같은 점수는 같은 순위
+    function rankWithinClass(totals) {
+      const out = {};
+      const gs = Object.keys(totals);
+      gs.forEach(function(g) {
+        const higher = gs.filter(function(h) { return totals[h] > totals[g]; }).length;
+        out[g] = { total: totals[g], rank: higher + 1, base: rankBase(higher + 1) };
+      });
+      return out;
+    }
+
     function planScoreOf(reason) {
       const r = PLAN_REASONS.filter(function(x) { return x.key === reason; })[0];
       return r ? r.score : null;
@@ -1022,6 +1066,15 @@
       const detailMissingRef = useRef(false);
       // 모둠 메모 (선생님만 보는 참고용): 키 '반-조' → 글. 학생이 읽을 수 없는 서버 표에 따로 저장
       const [groupNotes, setGroupNotes] = useState({});
+      // 모둠 한눈에 채점: 저장된 세부 채점 / 고치는 중 / 체크리스트 문장
+      const [groupRubrics, setGroupRubrics] = useState({});   // '반-조' → { c1, c2, c3, checks: { c1: [], c2: [], c3: [] } }
+      const [rubricDrafts, setRubricDrafts] = useState({});   // '반-조' → 고친 값 (c1, c2, c3, checks, performDeduct, planReason)
+      const [checklist, setChecklist] = useState(DEFAULT_CHECKLIST);
+      const [checklistEdit, setChecklistEdit] = useState(null); // { c1: '줄바꿈 글', ... }
+      const [openGroupKey, setOpenGroupKey] = useState('');
+      const [memoDialog, setMemoDialog] = useState(null);       // { c, g, oldText, newText }
+      const [gradeBusy, setGradeBusy] = useState('');
+      const [rubricReady, setRubricReady] = useState(true);
       const groupNotesRef = useRef({});
       groupNotesRef.current = groupNotes;
       const groupNoteOf = function(c, g) {
@@ -2214,11 +2267,155 @@
       const loadGroupNotes = async function() {
         const r = await teacherRpc('teacher_list_group_notes', {});
         if (r.data && r.data.status === 'ok') {
-          const m = {};
-          (r.data.notes || []).forEach(function(x) { m[groupKey(x.class_no, x.group_no)] = x.body || ''; });
+          const m = {}, rb = {};
+          (r.data.notes || []).forEach(function(x) {
+            const k = groupKey(x.class_no, x.group_no);
+            m[k] = x.body || '';
+            if (x.rubric) rb[k] = x.rubric;
+          });
           groupNotesRef.current = m;
           setGroupNotes(m);
+          setGroupRubrics(rb);
+          setRubricReady((r.data.notes || []).length === 0 || (r.data.notes || []).some(function(x) { return 'rubric' in x; }));
         }
+        const st = await teacherRpc('teacher_get_setting', { p_key: 'group_checklist' });
+        if (st.missing) setRubricReady(false);
+        if (st.data && st.data.status === 'ok' && st.data.value) {
+          setChecklist(Object.assign({}, DEFAULT_CHECKLIST, st.data.value));
+        }
+      };
+
+      // ---------------- 모둠 한눈에 채점 ----------------
+      const savedRubric = function(c, g) { return groupRubrics[groupKey(c, g)] || {}; };
+      // 화면에 보이는 값 = 저장된 세부 채점 + 모둠 점수 사유 + 고치는 중인 값
+      const rubricOf = function(c, g) {
+        const k = groupKey(c, g);
+        const sr = savedRubric(c, g);
+        const gd = groupDetailOf(groupInfo[k] || {});
+        const base = {
+          c1: isNum(sr.c1) ? sr.c1 : null, c2: isNum(sr.c2) ? sr.c2 : null, c3: isNum(sr.c3) ? sr.c3 : null,
+          checks: Object.assign({ c1: [], c2: [], c3: [] }, sr.checks || {}),
+          performDeduct: !!gd.performDeduct, planReason: gd.planReason || ''
+        };
+        return Object.assign(base, rubricDrafts[k] || {});
+      };
+      const setRubricDraft = function(c, g, patch) {
+        const k = groupKey(c, g);
+        setRubricDrafts(function(prev) { return Object.assign({}, prev, { [k]: Object.assign({}, prev[k] || {}, patch) }); });
+      };
+      const toggleCheck = function(c, g, crit, sentence) {
+        const r = rubricOf(c, g);
+        const list = (r.checks[crit] || []).slice();
+        const i = list.indexOf(sentence);
+        if (i === -1) list.push(sentence); else list.splice(i, 1);
+        const checks = Object.assign({}, r.checks); checks[crit] = list;
+        setRubricDraft(c, g, { checks: checks });
+      };
+      // 반 안 순위 계산 (세 기준을 모두 고른 조만)
+      const classCalc = function(c) {
+        const totals = {};
+        GROUPS.forEach(function(g) {
+          const r = rubricOf(c, g);
+          if (isNum(r.c1) && isNum(r.c2) && isNum(r.c3)) totals[g] = r.c1 + r.c2 + r.c3;
+        });
+        return rankWithinClass(totals);
+      };
+      // 체크한 문장 → 모둠 메모 초안
+      const composeMemo = function(c, g) {
+        const r = rubricOf(c, g);
+        const lines = [];
+        GROUP_CRITERIA.forEach(function(cr) {
+          const list = r.checks[cr.key] || [];
+          if (list.length) lines.push(cr.label + ': ' + list.join(' '));
+        });
+        if (r.performDeduct) lines.push('소통 감점: 모둠 전체의 화합(소통)에 문제가 있어 공연하기 10점 감점.');
+        return lines.join('\n');
+      };
+      const openMemoDialog = function(c, g) {
+        const draft = composeMemo(c, g);
+        if (!draft) { showToast('체크한 문장이 없어요. 체크리스트에서 문장을 먼저 골라 주세요.'); return; }
+        setMemoDialog({ c: c, g: g, oldText: groupNoteOf(c, g), newText: draft });
+      };
+      const applyMemo = async function(mode) {
+        const d = memoDialog;
+        if (!d) return;
+        if (mode === 'keep') { setMemoDialog(null); return; }
+        const text = mode === 'append' && d.oldText ? d.oldText.replace(/\s+$/, '') + '\n\n' + d.newText : d.newText;
+        const ok = await saveGroupNote(d.c, d.g, text.trim());
+        if (ok) {
+          setMemoDialog(null);
+          showToast(d.c + '반 ' + d.g + '조 모둠 메모를 ' + (mode === 'append' ? '기존 메모 뒤에 붙여' : '') + ' 저장했습니다. 📝');
+        }
+      };
+      // 반 전체 저장: 세부 채점(선생님만) + 공연하기(순위로 30/20/10, 소통 감점) + 기획하기
+      const saveClassGrades = async function(c) {
+        if (gradeBusy) return;
+        if (!cloudReady()) { showToast(SERVER_DOWN_MSG, 6000); return; }
+        setGradeBusy(String(c));
+        try {
+          const calc = classCalc(c);
+          const done = [], released = [];
+          for (let i = 0; i < GROUPS.length; i++) {
+            const g = GROUPS[i], k = groupKey(c, g);
+            const r = rubricOf(c, g);
+            const sr = savedRubric(c, g);
+            const rubric = { c1: r.c1, c2: r.c2, c3: r.c3, checks: r.checks };
+            const oldRubric = { c1: isNum(sr.c1) ? sr.c1 : null, c2: isNum(sr.c2) ? sr.c2 : null, c3: isNum(sr.c3) ? sr.c3 : null, checks: Object.assign({ c1: [], c2: [], c3: [] }, sr.checks || {}) };
+            if (JSON.stringify(rubric) !== JSON.stringify(oldRubric)) {
+              const rr = await teacherRpc('teacher_save_group_rubric', { p_class: Number(c), p_group: g, p_rubric: rubric });
+              if (rr.noToken || rr.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+              if (rr.missing) { showToast('세부 채점을 저장하려면 먼저 공연평가_모둠채점_SQL.sql을 실행해 주세요.', 7000); return; }
+              if (rr.error || rr.net || rr.data !== 'ok') { showToast(c + '반 ' + g + '조 세부 채점을 저장하지 못했습니다.', 5000); return; }
+              setGroupRubrics(function(prev) { return Object.assign({}, prev, { [k]: rubric }); });
+            }
+            // 공연하기: 세 기준을 다 채점한 조만 순위로 정함 (아니면 지금 점수 유지)
+            const gi = groupInfoRef.current[k] || {};
+            const gd = groupDetailOf(gi);
+            const base = calc[g] ? calc[g].base : (Number(gd.performBase) || null);
+            const plan = planScoreOf(r.planReason), perform = performScoreOf(base, r.performDeduct);
+            const detail = { planReason: r.planReason || '', performBase: base || null, performDeduct: !!r.performDeduct };
+            const curPlan = isNum(gi.plan_score) ? gi.plan_score : null, curPerform = isNum(gi.perform_score) ? gi.perform_score : null;
+            const scoreChanged = plan !== curPlan || perform !== curPerform;
+            if (scoreChanged || JSON.stringify(detailCore(gi.detail)) !== JSON.stringify(detail)) {
+              // 모둠 정보 표에만 남아 있던 예전 메모는 먼저 잠긴 표로 옮김 (사라지지 않도록)
+              const legacyNote = groupNoteOf(c, g);
+              if (needNoteSave(c, g, legacyNote)) {
+                const moved = await saveGroupNote(c, g, legacyNote);
+                if (!moved) return;
+              }
+              const row = await saveGroupRow(c, g, { plan_score: plan, perform_score: perform, detail: detail });
+              if (!row) { showToast(c + '반 ' + g + '조 점수를 저장하지 못했습니다. ' + groupErrorText(), 8000); return; }
+              done.push(g + '조');
+              if (scoreChanged) {
+                const rel = await releaseGroupConfirmations(c, g, null);
+                rel.forEach(function(x) { released.push(x); });
+              }
+            }
+          }
+          setRubricDrafts(function(prev) {
+            const up = Object.assign({}, prev);
+            GROUPS.forEach(function(g) { delete up[groupKey(c, g)]; });
+            return up;
+          });
+          showToast(c + '반 채점을 저장했습니다.' + (done.length ? ' (점수 바뀐 조: ' + done.join(', ') + ')' : '') +
+            (released.length ? ' 점수가 바뀌어 ' + released.join(', ') + ' 학생의 확정이 해제되었습니다.' : ''), released.length ? 8000 : 4000);
+        } finally {
+          setGradeBusy('');
+        }
+      };
+      const saveChecklist = async function() {
+        if (!checklistEdit) return;
+        const next = {};
+        GROUP_CRITERIA.forEach(function(cr) {
+          next[cr.key] = String(checklistEdit[cr.key] || '').split('\n').map(function(x) { return x.trim(); }).filter(function(x) { return x; });
+        });
+        const r = await teacherRpc('teacher_set_setting', { p_key: 'group_checklist', p_value: next });
+        if (r.noToken || r.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
+        if (r.missing) { showToast('문장을 저장하려면 먼저 공연평가_모둠채점_SQL.sql을 실행해 주세요.', 7000); return; }
+        if (r.error || r.net || r.data !== 'ok') { showToast('저장하지 못했습니다. 잠시 후 다시 시도해 주세요.', 5000); return; }
+        setChecklist(next);
+        setChecklistEdit(null);
+        showToast('체크리스트 문장을 저장했습니다.');
       };
       const saveGroupNote = async function(c, g, text) {
         const r = await teacherRpc('teacher_save_group_note', { p_class: Number(c), p_group: Number(g), p_body: text });
@@ -3575,6 +3772,189 @@
         );
       };
 
+      // [교사] 모둠 한눈에 채점 (5~8반)
+      const renderGroupGradeTab = function() {
+        const drop = function(options, value, onChange, extraCls) {
+          return e('select', { value: isNum(value) ? String(value) : '', onChange: function(ev) { onChange(ev.target.value === '' ? null : Number(ev.target.value)); },
+            className: 'p-1 border border-slate-300 rounded text-xs font-bold bg-white ' + (extraCls || '') },
+            e('option', { value: '' }, '–'),
+            options.map(function(o) { return e('option', { key: o, value: String(o) }, o); })
+          );
+        };
+        const classSection = function(c) {
+          const calc = classCalc(c);
+          const scoredN = Object.keys(calc).length;
+          // 고친 조 + 순위가 바뀌어 저장된 점수와 달라진 조
+          const dirtyN = GROUPS.filter(function(g) {
+            const k = groupKey(c, g);
+            if (rubricDrafts[k]) return true;
+            const gi = groupInfo[k] || {};
+            const r = rubricOf(c, g);
+            const base = calc[g] ? calc[g].base : (Number(groupDetailOf(gi).performBase) || null);
+            const pf = performScoreOf(base, r.performDeduct), pl = planScoreOf(r.planReason);
+            return pf !== (isNum(gi.perform_score) ? gi.perform_score : null) || pl !== (isNum(gi.plan_score) ? gi.plan_score : null);
+          }).length;
+          return e('div', { key: c, className: 'bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden' },
+            e('div', { className: 'px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2' },
+              e('p', { className: 'text-base font-black text-slate-900' }, c + '반'),
+              scoredN > 0 && scoredN < GROUPS.length && e('span', { className: 'text-2xs font-bold text-amber-700' }, '아직 ①②③을 다 고르지 않은 조가 있어 순위가 바뀔 수 있어요'),
+              dirtyN > 0 && e('span', { className: 'text-2xs font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800' }, '저장할 변경 ' + dirtyN + '개 조'),
+              e('button', { onClick: function() { saveClassGrades(c); }, disabled: !!gradeBusy, className: 'ml-auto px-4 py-1.5 rounded-lg text-white text-xs font-bold ' + (dirtyN ? 'bg-purple-700 hover:bg-purple-800' : 'bg-slate-400 hover:bg-slate-500') + (gradeBusy ? ' opacity-60 cursor-wait' : '') },
+                gradeBusy === String(c) ? '저장 중…' : c + '반 저장')
+            ),
+            e('div', { className: 'overflow-x-auto' },
+              e('table', { className: 'w-full text-xs' },
+                e('thead', null, e('tr', { className: 'border-b border-slate-200 whitespace-nowrap text-left text-slate-600' },
+                  e('th', { className: 'py-2 px-2' }, '조'), e('th', { className: 'px-2' }, '공연'),
+                  GROUP_CRITERIA.map(function(cr) { return e('th', { key: cr.key, className: 'px-2 text-center', title: cr.desc }, cr.label, e('span', { className: 'text-2xs text-slate-400 ml-0.5' }, '(' + cr.max + ')')); }),
+                  e('th', { className: 'px-2 text-center' }, '합계'), e('th', { className: 'px-2 text-center' }, '반 순위'),
+                  e('th', { className: 'px-2 text-center' }, '완성도'), e('th', { className: 'px-2 text-center' }, '소통 감점'),
+                  e('th', { className: 'px-2 text-center bg-violet-50' }, '공연하기'), e('th', { className: 'px-2' }, '기획하기'),
+                  e('th', { className: 'px-2 text-center' }, '체크리스트·메모')
+                )),
+                e('tbody', { className: 'divide-y divide-slate-100' },
+                  GROUPS.map(function(g) {
+                    const k = groupKey(c, g);
+                    const gi = groupInfo[k] || {};
+                    const r = rubricOf(c, g);
+                    const cl = calc[g];
+                    const gd = groupDetailOf(gi);
+                    const base = cl ? cl.base : (Number(gd.performBase) || null);
+                    const perform = performScoreOf(base, r.performDeduct);
+                    const plan = planScoreOf(r.planReason);
+                    const nChecks = GROUP_CRITERIA.reduce(function(a, cr) { return a + (r.checks[cr.key] || []).length; }, 0);
+                    const hasMemo = !!groupNoteOf(c, g);
+                    const changed = !!rubricDrafts[k];
+                    const curPerform = isNum(gi.perform_score) ? gi.perform_score : null;
+                    const open = openGroupKey === k;
+                    const rows = [e('tr', { key: k, className: 'whitespace-nowrap ' + (changed ? 'bg-amber-50' : '') },
+                      e('td', { className: 'py-2 px-2 font-black' }, g + '조'),
+                      e('td', { className: 'px-2 max-w-[180px]' },
+                        e('p', { className: 'font-bold truncate' }, gi.title || e('span', { className: 'text-slate-300' }, '제목 미등록')),
+                        gi.video_url && e('a', { href: gi.video_url, target: '_blank', rel: 'noopener noreferrer', className: 'text-2xs text-rose-600 font-bold' }, e('i', { className: 'fa-brands fa-youtube mr-0.5' }), '영상')
+                      ),
+                      GROUP_CRITERIA.map(function(cr) {
+                        return e('td', { key: cr.key, className: 'px-2 text-center' }, drop(cr.options, r[cr.key], function(v) { const p0 = {}; p0[cr.key] = v; setRubricDraft(c, g, p0); }));
+                      }),
+                      e('td', { className: 'px-2 text-center font-bold' }, cl ? cl.total : '–'),
+                      e('td', { className: 'px-2 text-center' }, cl ? cl.rank + '등' : '–'),
+                      e('td', { className: 'px-2 text-center font-bold' }, base ? base : '–'),
+                      e('td', { className: 'px-2 text-center' }, e('input', { type: 'checkbox', checked: !!r.performDeduct, onChange: function() { setRubricDraft(c, g, { performDeduct: !r.performDeduct }); }, title: '모둠 전체 소통 문제 → 10점 감점 (최저 10점)' })),
+                      e('td', { className: 'px-2 text-center bg-violet-50' },
+                        e('b', { className: 'text-violet-800 text-sm' }, perform === null ? '–' : perform),
+                        curPerform !== perform && e('span', { className: 'block text-2xs text-amber-700' }, '지금 저장된 점수 ' + (curPerform === null ? '없음' : curPerform))
+                      ),
+                      e('td', { className: 'px-2' },
+                        e('select', { value: r.planReason || '', onChange: function(ev) { setRubricDraft(c, g, { planReason: ev.target.value }); }, className: 'p-1 border border-slate-300 rounded text-xs bg-white max-w-[170px]' },
+                          e('option', { value: '' }, '채점 전'),
+                          PLAN_REASONS.map(function(pr) { return e('option', { key: pr.key, value: pr.key }, pr.label + ' (' + pr.score + ')'); })
+                        ),
+                        plan !== null && e('span', { className: 'ml-1 font-bold' }, plan)
+                      ),
+                      e('td', { className: 'px-2 text-center' },
+                        e('button', { onClick: function() { setOpenGroupKey(open ? '' : k); }, className: 'px-2.5 py-1 rounded text-2xs font-bold ' + (open ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200') },
+                          (open ? '접기' : '펼치기') + (nChecks ? ' · 체크 ' + nChecks : '')),
+                        hasMemo && e('span', { className: 'ml-1 text-2xs text-emerald-700 font-bold', title: groupNoteOf(c, g) }, '메모 있음')
+                      )
+                    )];
+                    if (open) {
+                      const draft = composeMemo(c, g);
+                      rows.push(e('tr', { key: k + '-open' }, e('td', { colSpan: 12, className: 'p-3 bg-slate-50' },
+                        e('div', { className: 'grid grid-cols-1 lg:grid-cols-3 gap-3' },
+                          GROUP_CRITERIA.map(function(cr) {
+                            const list = (checklist[cr.key] || []).slice();
+                            // 예전에 체크했지만 지금 목록에서 지운 문장도 보이게
+                            (r.checks[cr.key] || []).forEach(function(x) { if (list.indexOf(x) === -1) list.push(x); });
+                            return e('div', { key: cr.key, className: 'bg-white rounded-xl border border-slate-200 p-2.5 space-y-1' },
+                              e('p', { className: 'text-xs font-black text-slate-800' }, cr.label + ' ', e('span', { className: 'text-2xs font-medium text-slate-400' }, cr.desc)),
+                              list.map(function(sent) {
+                                const on = (r.checks[cr.key] || []).indexOf(sent) !== -1;
+                                return e('label', { key: sent, className: 'flex items-start gap-1.5 text-2xs leading-snug cursor-pointer p-1 rounded ' + (on ? 'bg-violet-50' : '') },
+                                  e('input', { type: 'checkbox', checked: on, onChange: function() { toggleCheck(c, g, cr.key, sent); }, className: 'mt-0.5' }),
+                                  e('span', { className: on ? 'text-violet-900 font-bold' : 'text-slate-700' }, sent));
+                              })
+                            );
+                          })
+                        ),
+                        e('div', { className: 'mt-3 grid grid-cols-1 md:grid-cols-2 gap-3' },
+                          e('div', { className: 'bg-white rounded-xl border border-violet-200 p-2.5' },
+                            e('p', { className: 'text-xs font-black text-violet-800 mb-1' }, '체크한 문장으로 만든 메모 초안'),
+                            e('p', { className: 'whitespace-pre-wrap text-2xs text-slate-700 min-h-[3em]' }, draft || '문장을 체크하면 여기에 만들어져요.'),
+                            e('button', { onClick: function() { openMemoDialog(c, g); }, className: 'mt-2 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-2xs font-bold' }, '모둠 메모에 반영하기')
+                          ),
+                          e('div', { className: 'bg-white rounded-xl border border-slate-200 p-2.5' },
+                            e('p', { className: 'text-xs font-black text-slate-800 mb-1' }, e('i', { className: 'fa-solid fa-lock text-rose-500 mr-1' }), '지금 저장된 모둠 메모 (선생님만)'),
+                            e('p', { className: 'whitespace-pre-wrap text-2xs text-slate-700 min-h-[3em]' }, groupNoteOf(c, g) || '아직 메모가 없어요.')
+                          )
+                        ),
+                        e('p', { className: 'mt-2 text-2xs text-slate-500' }, '※ 체크한 문장은 [' + c + '반 저장]을 눌러야 저장돼요. 메모는 [모둠 메모에 반영하기]에서 따로 저장돼요.')
+                      )));
+                    }
+                    return rows;
+                  })
+                )
+              )
+            )
+          );
+        };
+        return e('div', { className: 'space-y-4' },
+          e('div', { className: 'bg-white rounded-2xl border border-slate-200 p-4 shadow-sm flex flex-col md:flex-row md:items-center gap-3' },
+            e('div', { className: 'text-xs text-slate-600 leading-relaxed flex-1' },
+              e('p', { className: 'text-sm font-black text-slate-900 mb-1' }, '모둠 한눈에 채점 (2학년 5~8반)'),
+              e('p', null, '공연하기 완성도 = ①+②+③ 합계로 같은 반 안 순위 → 1·2등 30점, 3·4등 20점, 5등 10점 (같은 점수는 같은 순위). 소통 감점은 −10점 (최저 10점).'),
+              e('p', null, '세부 점수·체크리스트·모둠 메모는 선생님만 봐요. 학생에게는 [확정하기]를 누른 뒤 공연하기·기획하기 점수와 자동 코멘트만 보여요.')
+            ),
+            e('button', { onClick: function() { const ed = {}; GROUP_CRITERIA.forEach(function(cr) { ed[cr.key] = (checklist[cr.key] || []).join('\n'); }); setChecklistEdit(ed); }, className: 'px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap' }, e('i', { className: 'fa-solid fa-pen mr-1' }), '체크리스트 문장 고치기')
+          ),
+          !rubricReady && e('p', { className: 'text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3' }, '세부 점수와 체크리스트를 저장하려면 공연평가_모둠채점_SQL.sql을 먼저 실행해 주세요. (실행 전에도 화면에서 계산은 할 수 있어요)'),
+          CLASSES.map(classSection),
+          // 메모 반영 확인 창
+          memoDialog && e('div', { className: 'fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-900/60 backdrop-blur-sm' },
+            e('div', { className: 'bg-white rounded-3xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-3 shadow-2xl text-xs' },
+              e('p', { className: 'text-sm font-black text-slate-900' }, memoDialog.c + '반 ' + memoDialog.g + '조 모둠 메모'),
+              memoDialog.oldText
+                ? e('p', { className: 'font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2' }, '이미 저장된 메모가 있어요. 어떻게 할지 골라 주세요.')
+                : null,
+              e('div', { className: 'grid grid-cols-1 ' + (memoDialog.oldText ? 'md:grid-cols-2' : '') + ' gap-3' },
+                memoDialog.oldText && e('div', null,
+                  e('p', { className: 'font-bold text-slate-700 mb-1' }, '지금 저장된 메모'),
+                  e('p', { className: 'whitespace-pre-wrap p-2.5 rounded-lg bg-slate-50 border border-slate-200 min-h-[8em]' }, memoDialog.oldText)
+                ),
+                e('div', null,
+                  e('p', { className: 'font-bold text-violet-800 mb-1' }, '새 메모 (고칠 수 있어요)'),
+                  e('textarea', { rows: 8, value: memoDialog.newText, onChange: function(ev) { setMemoDialog(Object.assign({}, memoDialog, { newText: ev.target.value })); }, className: 'w-full p-2.5 rounded-lg border border-violet-300 leading-relaxed' })
+                )
+              ),
+              e('div', { className: 'flex flex-wrap justify-end gap-2' },
+                e('button', { onClick: function() { applyMemo('keep'); }, className: 'px-3 py-2 rounded-xl border font-bold' }, memoDialog.oldText ? '그대로 두기' : '취소'),
+                memoDialog.oldText && e('button', { onClick: function() { applyMemo('append'); }, className: 'px-3 py-2 rounded-xl bg-slate-700 text-white font-bold' }, '기존 메모 뒤에 붙이기'),
+                e('button', { onClick: function() { applyMemo('replace'); }, className: 'px-3 py-2 rounded-xl bg-violet-600 text-white font-bold' }, memoDialog.oldText ? '새 메모로 바꾸기' : '메모로 저장')
+              )
+            )
+          ),
+          // 체크리스트 문장 고치기 창
+          checklistEdit && e('div', { className: 'fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-900/60 backdrop-blur-sm' },
+            e('div', { className: 'bg-white rounded-3xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-3 shadow-2xl text-xs' },
+              e('p', { className: 'text-sm font-black text-slate-900' }, '체크리스트 문장 고치기'),
+              e('p', { className: 'text-slate-500' }, '한 줄에 한 문장씩 적어 주세요. 이미 체크해 둔 문장은 목록에서 지워도 그 모둠에는 남아 있어요.'),
+              GROUP_CRITERIA.map(function(cr) {
+                return e('div', { key: cr.key },
+                  e('p', { className: 'font-bold text-slate-700 mb-1' }, cr.label + ' — ' + cr.desc),
+                  e('textarea', { rows: 6, value: checklistEdit[cr.key] || '', onChange: function(ev) { const up = Object.assign({}, checklistEdit); up[cr.key] = ev.target.value; setChecklistEdit(up); }, className: 'w-full p-2 border border-slate-300 rounded-lg leading-relaxed' })
+                );
+              }),
+              e('div', { className: 'flex justify-between gap-2' },
+                e('button', { onClick: function() { const ed = {}; GROUP_CRITERIA.forEach(function(cr) { ed[cr.key] = DEFAULT_CHECKLIST[cr.key].join('\n'); }); setChecklistEdit(ed); }, className: 'px-3 py-2 rounded-xl border font-bold text-slate-500' }, '처음 문장으로 되돌리기'),
+                e('div', { className: 'flex gap-2' },
+                  e('button', { onClick: function() { setChecklistEdit(null); }, className: 'px-3 py-2 rounded-xl border font-bold' }, '취소'),
+                  e('button', { onClick: saveChecklist, className: 'px-4 py-2 rounded-xl bg-purple-700 text-white font-bold' }, '저장')
+                )
+              )
+            )
+          )
+        );
+      };
+
       const renderGroupsTab = function() {
         const c = groupClass;
         return e('div', { className: 'space-y-4' },
@@ -3718,10 +4098,12 @@
           e('div', { className: 'flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2' },
             subTabBtn('submissions', 'fa-clipboard-list', '학생 제출 및 채점 (' + studentList.length + '명)'),
             subTabBtn('groups', 'fa-people-group', '모둠 관리 · 받은 평가 모아보기'),
+            subTabBtn('group_grade', 'fa-table-cells', '모둠 한눈에 채점 (5~8반)'),
             subTabBtn('auth_edit', 'fa-key', '교사 계정 설정')
           ),
           teacherSubTab === 'submissions' && renderSubmissionsTab(),
           teacherSubTab === 'groups' && renderGroupsTab(),
+          teacherSubTab === 'group_grade' && renderGroupGradeTab(),
           teacherSubTab === 'auth_edit' && renderAuthTab()
         );
       };
