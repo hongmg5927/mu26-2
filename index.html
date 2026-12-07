@@ -2295,6 +2295,7 @@
         const base = {
           c1: isNum(sr.c1) ? sr.c1 : null, c2: isNum(sr.c2) ? sr.c2 : null, c3: isNum(sr.c3) ? sr.c3 : null,
           checks: Object.assign({ c1: [], c2: [], c3: [] }, sr.checks || {}),
+          perfs: Array.isArray(sr.perfs) ? sr.perfs : [],
           performDeduct: !!gd.performDeduct, planReason: gd.planReason || ''
         };
         return Object.assign(base, rubricDrafts[k] || {});
@@ -2311,6 +2312,32 @@
         const checks = Object.assign({}, r.checks); checks[crit] = list;
         setRubricDraft(c, g, { checks: checks });
       };
+      // ③ 음악 실력: 연주별 점수 (0 / 0.5 / 1.0) — 선생님만 봄
+      const setPerfs = function(c, g, list) { setRubricDraft(c, g, { perfs: list }); };
+      const updatePerf = function(c, g, i, patch) {
+        const list = (rubricOf(c, g).perfs || []).map(function(x) { return Object.assign({}, x); });
+        list[i] = Object.assign({ name: '', score: null }, list[i] || {}, patch);
+        setPerfs(c, g, list);
+      };
+      const addPerfs = function(c, g, n) {
+        const list = (rubricOf(c, g).perfs || []).slice();
+        for (let i = 0; i < n; i++) list.push({ name: '', score: null });
+        setPerfs(c, g, list);
+      };
+      const removePerf = function(c, g, i) {
+        const list = (rubricOf(c, g).perfs || []).slice();
+        const p = list[i] || {};
+        if ((p.name || isNum(p.score)) && !window.confirm((i + 1) + '번 연주 칸을 지울까요?')) return;
+        list.splice(i, 1);
+        setPerfs(c, g, list);
+      };
+      const perfSummary = function(perfs) {
+        const list = perfs || [];
+        const scored = list.filter(function(p) { return isNum(p.score); });
+        const sum = scored.reduce(function(a, p) { return a + p.score; }, 0);
+        return { count: list.length, scored: scored.length, sum: Math.round(sum * 10) / 10 };
+      };
+
       // 반 안 순위 계산 (세 기준을 모두 고른 조만)
       const classCalc = function(c) {
         const totals = {};
@@ -2359,8 +2386,8 @@
             const g = GROUPS[i], k = groupKey(c, g);
             const r = rubricOf(c, g);
             const sr = savedRubric(c, g);
-            const rubric = { c1: r.c1, c2: r.c2, c3: r.c3, checks: r.checks };
-            const oldRubric = { c1: isNum(sr.c1) ? sr.c1 : null, c2: isNum(sr.c2) ? sr.c2 : null, c3: isNum(sr.c3) ? sr.c3 : null, checks: Object.assign({ c1: [], c2: [], c3: [] }, sr.checks || {}) };
+            const rubric = { c1: r.c1, c2: r.c2, c3: r.c3, checks: r.checks, perfs: r.perfs || [] };
+            const oldRubric = { c1: isNum(sr.c1) ? sr.c1 : null, c2: isNum(sr.c2) ? sr.c2 : null, c3: isNum(sr.c3) ? sr.c3 : null, checks: Object.assign({ c1: [], c2: [], c3: [] }, sr.checks || {}), perfs: Array.isArray(sr.perfs) ? sr.perfs : [] };
             if (JSON.stringify(rubric) !== JSON.stringify(oldRubric)) {
               const rr = await teacherRpc('teacher_save_group_rubric', { p_class: Number(c), p_group: g, p_rubric: rubric });
               if (rr.noToken || rr.denied) { showToast(TEACHER_RELOGIN_MSG, 6000); return; }
@@ -3834,7 +3861,11 @@
                         gi.video_url && e('a', { href: gi.video_url, target: '_blank', rel: 'noopener noreferrer', className: 'text-2xs text-rose-600 font-bold' }, e('i', { className: 'fa-brands fa-youtube mr-0.5' }), '영상')
                       ),
                       GROUP_CRITERIA.map(function(cr) {
-                        return e('td', { key: cr.key, className: 'px-2 text-center' }, drop(cr.options, r[cr.key], function(v) { const p0 = {}; p0[cr.key] = v; setRubricDraft(c, g, p0); }));
+                        const ps = cr.key === 'c3' ? perfSummary(r.perfs) : null;
+                        return e('td', { key: cr.key, className: 'px-2 text-center' },
+                          drop(cr.options, r[cr.key], function(v) { const p0 = {}; p0[cr.key] = v; setRubricDraft(c, g, p0); }),
+                          ps && ps.count > 0 && e('span', { className: 'block text-2xs font-bold text-sky-700 mt-0.5', title: '연주별 점수 합계 (채점한 연주 / 전체 연주)' }, '연주 합 ' + ps.sum + ' (' + ps.scored + '/' + ps.count + ')')
+                        );
                       }),
                       e('td', { className: 'px-2 text-center font-bold' }, cl ? cl.total : '–'),
                       e('td', { className: 'px-2 text-center' }, cl ? cl.rank + '등' : '–'),
@@ -3859,7 +3890,35 @@
                     )];
                     if (open) {
                       const draft = composeMemo(c, g);
+                      const ps = perfSummary(r.perfs);
+                      const perfOpts = [['', '–'], ['0', '0'], ['0.5', '0.5'], ['1', '1.0']];
                       rows.push(e('tr', { key: k + '-open' }, e('td', { colSpan: 12, className: 'p-3 bg-slate-50' },
+                        // ③ 음악 실력: 연주별 점수
+                        e('div', { className: 'mb-3 bg-white rounded-xl border border-sky-200 p-3 space-y-2' },
+                          e('div', { className: 'flex flex-wrap items-center gap-2' },
+                            e('p', { className: 'text-xs font-black text-sky-900' }, '③ 음악 실력 — 연주별 점수 (0 / 0.5 / 1.0)'),
+                            e('span', { className: 'text-xs font-black px-2.5 py-0.5 rounded-full bg-sky-600 text-white' }, '합계 ' + ps.sum + '점'),
+                            e('span', { className: 'text-2xs text-slate-500' }, '연주 ' + ps.count + '개 중 ' + ps.scored + '개 채점'),
+                            e('span', { className: 'text-2xs text-slate-400' }, '— 합계를 보고 위의 ③ 음악 실력(30/20/10)을 골라 주세요')
+                          ),
+                          ps.count === 0
+                            ? e('div', { className: 'flex flex-wrap items-center gap-1.5 text-2xs' },
+                                e('span', { className: 'text-slate-500' }, '연주 칸 만들기:'),
+                                [5, 6, 7].map(function(n0) { return e('button', { key: n0, onClick: function() { addPerfs(c, g, n0); }, className: 'px-2.5 py-1 rounded-lg bg-sky-100 text-sky-800 font-bold hover:bg-sky-200' }, n0 + '개'); })
+                              )
+                            : e('div', { className: 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-1.5' },
+                                (r.perfs || []).map(function(p, i) {
+                                  return e('div', { key: i, className: 'flex items-center gap-1.5 p-1.5 rounded-lg border ' + (isNum(p.score) ? 'border-sky-200 bg-sky-50' : 'border-slate-200 bg-white') },
+                                    e('span', { className: 'w-5 text-center text-2xs font-black text-slate-500' }, i + 1),
+                                    e('input', { value: p.name || '', placeholder: '연주 (이름·곡, 선택)', onChange: function(ev) { updatePerf(c, g, i, { name: ev.target.value }); }, className: 'flex-1 min-w-0 p-1 border border-slate-300 rounded text-2xs bg-white' }),
+                                    e('select', { value: isNum(p.score) ? String(p.score) : '', onChange: function(ev) { updatePerf(c, g, i, { score: ev.target.value === '' ? null : Number(ev.target.value) }); }, className: 'p-1 border border-slate-300 rounded text-xs font-bold bg-white' },
+                                      perfOpts.map(function(o2) { return e('option', { key: o2[0], value: o2[0] }, o2[1]); })),
+                                    e('button', { onClick: function() { removePerf(c, g, i); }, title: '이 칸 지우기', className: 'px-1 text-slate-400 hover:text-rose-600' }, e('i', { className: 'fa-solid fa-xmark' }), e('span', { className: 'sr-only' }, '지우기'))
+                                  );
+                                }),
+                                e('button', { onClick: function() { addPerfs(c, g, 1); }, className: 'p-1.5 rounded-lg border border-dashed border-sky-300 text-2xs font-bold text-sky-700 hover:bg-sky-50' }, '+ 연주 추가')
+                              )
+                        ),
                         e('div', { className: 'grid grid-cols-1 lg:grid-cols-3 gap-3' },
                           GROUP_CRITERIA.map(function(cr) {
                             const list = (checklist[cr.key] || []).slice();
@@ -3887,7 +3946,7 @@
                             e('p', { className: 'whitespace-pre-wrap text-2xs text-slate-700 min-h-[3em]' }, groupNoteOf(c, g) || '아직 메모가 없어요.')
                           )
                         ),
-                        e('p', { className: 'mt-2 text-2xs text-slate-500' }, '※ 체크한 문장은 [' + c + '반 저장]을 눌러야 저장돼요. 메모는 [모둠 메모에 반영하기]에서 따로 저장돼요.')
+                        e('p', { className: 'mt-2 text-2xs text-slate-500' }, '※ 연주별 점수와 체크한 문장은 [' + c + '반 저장]을 눌러야 저장돼요. 메모는 [모둠 메모에 반영하기]에서 따로 저장돼요.')
                       )));
                     }
                     return rows;
