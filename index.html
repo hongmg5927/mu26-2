@@ -3906,11 +3906,11 @@
                                 e('span', { className: 'text-slate-500' }, '연주 칸 만들기:'),
                                 [5, 6, 7].map(function(n0) { return e('button', { key: n0, onClick: function() { addPerfs(c, g, n0); }, className: 'px-2.5 py-1 rounded-lg bg-sky-100 text-sky-800 font-bold hover:bg-sky-200' }, n0 + '개'); })
                               )
-                            : e('div', { className: 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-1.5' },
+                            : e('div', { className: 'grid grid-cols-1 lg:grid-cols-2 gap-1.5' },
                                 (r.perfs || []).map(function(p, i) {
                                   return e('div', { key: i, className: 'flex items-center gap-1.5 p-1.5 rounded-lg border ' + (isNum(p.score) ? 'border-sky-200 bg-sky-50' : 'border-slate-200 bg-white') },
                                     e('span', { className: 'w-5 text-center text-2xs font-black text-slate-500' }, i + 1),
-                                    e('input', { value: p.name || '', placeholder: '연주 (이름·곡, 선택)', onChange: function(ev) { updatePerf(c, g, i, { name: ev.target.value }); }, className: 'flex-1 min-w-0 p-1 border border-slate-300 rounded text-2xs bg-white' }),
+                                    e('input', { value: p.name || '', title: p.name || '', placeholder: '공연 형태 · 곡 · 발표자 (선택)', onChange: function(ev) { updatePerf(c, g, i, { name: ev.target.value }); }, className: 'flex-1 min-w-0 p-1 border border-slate-300 rounded text-xs bg-white' }),
                                     e('select', { value: isNum(p.score) ? String(p.score) : '', onChange: function(ev) { updatePerf(c, g, i, { score: ev.target.value === '' ? null : Number(ev.target.value) }); }, className: 'p-1 border border-slate-300 rounded text-xs font-bold bg-white' },
                                       perfOpts.map(function(o2) { return e('option', { key: o2[0], value: o2[0] }, o2[1]); })),
                                     e('button', { onClick: function() { removePerf(c, g, i); }, title: '이 칸 지우기', className: 'px-1 text-slate-400 hover:text-rose-600' }, e('i', { className: 'fa-solid fa-xmark' }), e('span', { className: 'sr-only' }, '지우기'))
